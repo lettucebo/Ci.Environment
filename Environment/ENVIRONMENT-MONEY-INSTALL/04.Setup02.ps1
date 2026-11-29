@@ -314,6 +314,57 @@ function Resolve-IdentitySid {
     return $account.Translate([Security.Principal.SecurityIdentifier]).Value
 }
 
+function Set-GpgAgentCachePolicy {
+    param([Parameter(Mandatory)][string]$Path)
+    $existing = if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        [IO.File]::ReadAllText($Path)
+    } else {
+        ''
+    }
+    $lines = @($existing -split '\r?\n' | Where-Object {
+        $_ -notmatch '^\s*(?:default-cache-ttl|max-cache-ttl|no-allow-external-cache)(?:\s|$)'
+    })
+    $contentLineCount = $lines.Count
+    while ($contentLineCount -gt 0 -and [string]::IsNullOrWhiteSpace($lines[$contentLineCount - 1])) {
+        $contentLineCount--
+    }
+    $lines = if ($contentLineCount -eq 0) {
+        @()
+    } else {
+        @($lines[0..($contentLineCount - 1)])
+    }
+    $lines += @(
+        'default-cache-ttl 604800',
+        'max-cache-ttl 604800',
+        'no-allow-external-cache'
+    )
+    $updated = ($lines -join [Environment]::NewLine) + [Environment]::NewLine
+    if ($existing -ceq $updated) { return }
+    $directory = Split-Path -Parent $Path
+    if (-not (Test-Path -LiteralPath $directory -PathType Container)) {
+        New-Item -ItemType Directory -Path $directory -Force | Out-Null
+    }
+    [IO.File]::WriteAllText($Path, $updated, [Text.UTF8Encoding]::new($false))
+}
+
+function Initialize-GpgLogonPolicy {
+    param([Parameter(Mandatory)][string]$GpgconfPath)
+    $homeLines = @(& $GpgconfPath --list-dirs homedir 2>$null)
+    if (-not $?) {
+        throw 'Could not locate the GnuPG home directory.'
+    }
+    $homeValues = @($homeLines | ForEach-Object { ([string]$_).Trim() } |
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if ($homeValues.Count -ne 1 -or -not [IO.Path]::IsPathFullyQualified($homeValues[0])) {
+        throw 'gpgconf did not return one absolute GnuPG home directory.'
+    }
+    $gpgHomePath = [IO.Path]::GetFullPath($homeValues[0])
+    if (-not (Test-Path -LiteralPath $gpgHomePath -PathType Container)) {
+        throw 'The active GnuPG home directory does not exist.'
+    }
+    Set-GpgAgentCachePolicy -Path (Join-Path $gpgHomePath 'gpg-agent.conf')
+}
+
 function Invoke-GpgLogonWarmup {
     param(
         [scriptblock]$InvokeNative = {
@@ -465,8 +516,10 @@ exit ([int](Invoke-GpgLogonWarmup))
 function Register-GpgLogonWarmup {
     param(
         [Parameter(Mandatory)][string]$Sid,
-        [Parameter(Mandatory)][string]$PowerShellPath
+        [Parameter(Mandatory)][string]$PowerShellPath,
+        [Parameter(Mandatory)][string]$GpgconfPath
     )
+    Initialize-GpgLogonPolicy -GpgconfPath $GpgconfPath
     $taskName = 'StartGpgAgentAtLogon'
     $action = New-GpgLogonAction -PowerShellPath $PowerShellPath
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $Sid
@@ -519,7 +572,16 @@ try {
     if (-not (Test-Path -LiteralPath $powerShellPath -PathType Leaf)) {
         throw "PowerShell 7 executable was not found at '$powerShellPath'."
     }
-    Register-GpgLogonWarmup -Sid $currentSid -PowerShellPath $powerShellPath | Out-Null
+    $configuredGpgProgram = (& git config --global --get gpg.program 2>$null | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or -not [IO.Path]::IsPathFullyQualified($configuredGpgProgram) -or
+        -not (Test-Path -LiteralPath $configuredGpgProgram -PathType Leaf)) {
+        throw 'The global Git gpg.program is missing or invalid. Re-run Step 3 before Step 4.'
+    }
+    $gpgconf = Join-Path (Split-Path $configuredGpgProgram -Parent) 'gpgconf.exe'
+    if (-not (Test-Path -LiteralPath $gpgconf -PathType Leaf)) {
+        throw "gpgconf.exe was not found beside '$configuredGpgProgram'."
+    }
+    Register-GpgLogonWarmup -Sid $currentSid -PowerShellPath $powerShellPath -GpgconfPath $gpgconf | Out-Null
     Show-Success -Message "GPG logon task 'StartGpgAgentAtLogon' is registered for SID $currentSid; Pinentry starts 30 seconds after the next logon if the key is locked."
 } catch {
     Add-StepWarning -Item 'StartGpgAgentAtLogon' -Message "Failed to set up GPG logon warm-up: $($_.Exception.Message)"

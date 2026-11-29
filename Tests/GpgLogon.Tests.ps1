@@ -3,7 +3,10 @@ $source = Join-Path (Split-Path $PSScriptRoot -Parent) 'Environment\ENVIRONMENT-
 $tokens = $null; $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($source, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw "FAIL: parser errors in $source" }
-foreach ($name in 'Invoke-GpgLogonWarmup', 'New-GpgLogonAction', 'Resolve-IdentitySid', 'Register-GpgLogonWarmup') {
+foreach ($name in
+    'Set-GpgAgentCachePolicy', 'Initialize-GpgLogonPolicy',
+    'Invoke-GpgLogonWarmup', 'New-GpgLogonAction', 'Resolve-IdentitySid', 'Register-GpgLogonWarmup'
+) {
     $definition = @($ast.EndBlock.Statements | Where-Object {
         $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -eq $name
     })
@@ -261,7 +264,19 @@ try {
 $script:taskFixture = @{ Registrations = 0; StartCalls = 0; WrongDelay = $false; WrongPrincipal = $false }
 $script:registeredTask = $null
 $sid = 'S-1-5-21-111111111-222222222-333333333-1001'
-Register-GpgLogonWarmup -Sid $sid -PowerShellPath 'C:\Program Files\PowerShell\7\pwsh.exe' | Out-Null
+$gpgHome = Join-Path ([IO.Path]::GetTempPath()) "CiEnvironment-gpg-home-$([Guid]::NewGuid())"
+New-Item -ItemType Directory -Path $gpgHome -Force | Out-Null
+$gpgconfFixture = Join-Path $gpgHome 'gpgconf-fixture.ps1'
+@"
+Write-Output '$gpgHome'
+"@ | Set-Content -LiteralPath $gpgconfFixture -Encoding utf8NoBOM
+$upgradeConfig = Join-Path $gpgHome 'gpg-agent.conf'
+@('default-cache-ttl 604800', 'max-cache-ttl 604800') |
+    Set-Content -LiteralPath $upgradeConfig -Encoding utf8NoBOM
+Register-GpgLogonWarmup -Sid $sid -PowerShellPath 'C:\Program Files\PowerShell\7\pwsh.exe' `
+    -GpgconfPath $gpgconfFixture | Out-Null
+Assert ((Get-Content -LiteralPath $upgradeConfig) -contains 'no-allow-external-cache') `
+    'Step 4 registration must repair the current two-line GPG policy'
 Assert ($taskFixture.Registrations -eq 1) 'register the logon task exactly once'
 Assert ($taskFixture.StartCalls -eq 0) 'installation must not start the interactive GPG task'
 Assert ($registeredTask.TaskName -eq 'StartGpgAgentAtLogon') 'preserve the managed task name'
@@ -286,10 +301,12 @@ foreach ($failure in 'WrongDelay', 'WrongPrincipal') {
     $script:registeredTask = $null
     $threw = $false
     try {
-        Register-GpgLogonWarmup -Sid $sid -PowerShellPath 'C:\Program Files\PowerShell\7\pwsh.exe' | Out-Null
+        Register-GpgLogonWarmup -Sid $sid -PowerShellPath 'C:\Program Files\PowerShell\7\pwsh.exe' `
+            -GpgconfPath $gpgconfFixture | Out-Null
     } catch {
         $threw = $true
     }
     Assert $threw "$failure must fail post-registration verification"
 }
+Remove-Item -LiteralPath $gpgHome -Recurse -Force
 Write-Host 'PASS: GPG logon action validates configuration and warms only the configured key.'
