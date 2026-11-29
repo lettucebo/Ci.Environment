@@ -123,7 +123,7 @@ iex (Invoke-RestMethod 'https://raw.githubusercontent.com/lettucebo/Ci.Environme
 
 ### 步驟 4：附加工具
 
-安裝附加開發工具與設定。
+安裝附加開發工具與設定。請先執行步驟 3，設定全域 Git 簽署金鑰與 GPG 程式。下次登入桌面時，專用的使用者排程會延遲 30 秒，並在該金鑰鎖定時開啟 Gpg4win Pinentry。密碼最多由 `gpg-agent` 記憶七天，外部密碼快取已停用；安裝時只註冊排程，不會執行。可用 `Get-ScheduledTaskInfo -TaskName StartGpgAgentAtLogon` 檢查結果：`0` 代表已解鎖或原已快取、`20` 代表 Git/GPG 政策驗證失敗、`21` 代表簽署或 Pinentry 被取消或失敗。
 
 [開啟 `04.Setup02.ps1`](./Environment/ENVIRONMENT-MONEY-INSTALL/04.Setup02.ps1)
 

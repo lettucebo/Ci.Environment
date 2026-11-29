@@ -123,7 +123,7 @@ iex (Invoke-RestMethod 'https://raw.githubusercontent.com/lettucebo/Ci.Environme
 
 ### Step 4: Additional Tools
 
-Install additional development tools and configurations.
+Install additional development tools and configurations. Run Step 3 first so the global Git signing key and GPG program are configured. At the next desktop sign-in, a per-user scheduled task waits 30 seconds and uses that signing key to open Gpg4win Pinentry when the key is locked. The passphrase remains in `gpg-agent` for at most seven days, with external password caching disabled; the task is registered but never run during installation. Inspect failures with `Get-ScheduledTaskInfo -TaskName StartGpgAgentAtLogon`: `0` means the key was unlocked or already cached, `20` means Git/GPG policy validation failed, and `21` means signing or Pinentry was cancelled or failed.
 
 [Open `04.Setup02.ps1`](./Environment/ENVIRONMENT-MONEY-INSTALL/04.Setup02.ps1)
 

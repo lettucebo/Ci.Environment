@@ -283,8 +283,8 @@ if (-not (Get-Command nvm -ErrorAction SilentlyContinue)) {
   }
 }
 
-# [2/9] Auto-start gpg-agent for the current user at logon
-Show-Section -Message "[2/9] Auto-start GPG agent at logon" -Emoji "🔑" -Color "Green"
+# [2/9] Warm the current user's GPG signing key after logon
+Show-Section -Message "[2/9] Unlock GPG signing key after logon" -Emoji "🔑" -Color "Green"
 # gpg-agent is PER-USER (it serves the caller's GNUPGHOME), so a LocalSystem Windows service
 # cannot serve the interactive user's socket - which is why the old NSSM 'GpgAgentService'
 # (running `gpg-agent.exe --launch gpg-agent`; --launch is a gpgconf verb, not a gpg-agent one)
@@ -314,61 +314,277 @@ function Resolve-IdentitySid {
     return $account.Translate([Security.Principal.SecurityIdentifier]).Value
 }
 
-try {
-    # Resolve gpgconf.exe. 64-bit Gpg4win installs under 'C:\Program Files\GnuPG\bin' (matching the
-    # gpg.program path configured in 03.Setup01.ps1); keep the legacy x86 path as a fallback, then PATH.
-    $gpgconf = @(
-        "C:\Program Files\GnuPG\bin\gpgconf.exe",
-        "C:\Program Files (x86)\GnuPG\bin\gpgconf.exe"
-    ) | Where-Object { Test-Path $_ } | Select-Object -First 1
-    if (-not $gpgconf) { $gpgconf = (Get-Command gpgconf -ErrorAction SilentlyContinue).Source }
-    if (-not $gpgconf) { throw "gpgconf.exe not found (is Gpg4win installed?)." }
+function Set-GpgAgentCachePolicy {
+    param([Parameter(Mandatory)][string]$Path)
+    $existing = if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        [IO.File]::ReadAllText($Path)
+    } else {
+        ''
+    }
+    $lines = @($existing -split '\r?\n' | Where-Object {
+        $_ -notmatch '^\s*(?:default-cache-ttl|max-cache-ttl|no-allow-external-cache)(?:\s|$)'
+    })
+    $contentLineCount = $lines.Count
+    while ($contentLineCount -gt 0 -and [string]::IsNullOrWhiteSpace($lines[$contentLineCount - 1])) {
+        $contentLineCount--
+    }
+    $lines = if ($contentLineCount -eq 0) {
+        @()
+    } else {
+        @($lines[0..($contentLineCount - 1)])
+    }
+    $lines += @(
+        'default-cache-ttl 604800',
+        'max-cache-ttl 604800',
+        'no-allow-external-cache'
+    )
+    $updated = ($lines -join [Environment]::NewLine) + [Environment]::NewLine
+    if ($existing -ceq $updated) { return }
+    $directory = Split-Path -Parent $Path
+    if (-not (Test-Path -LiteralPath $directory -PathType Container)) {
+        New-Item -ItemType Directory -Path $directory -Force | Out-Null
+    }
+    [IO.File]::WriteAllText($Path, $updated, [Text.UTF8Encoding]::new($false))
+}
 
-    $gpgTaskName  = 'StartGpgAgentAtLogon'
-    $currentSid   = ([Security.Principal.WindowsIdentity]::GetCurrent()).User.Value
-    $gpgAction    = New-ScheduledTaskAction -Execute $gpgconf -Argument '--launch gpg-agent'
-    $gpgTrigger   = New-ScheduledTaskTrigger -AtLogOn -User $currentSid
-    $gpgPrincipal = New-ScheduledTaskPrincipal -UserId $currentSid -LogonType Interactive -RunLevel Limited
-    $gpgSettings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
-    Register-ScheduledTask -TaskName $gpgTaskName -Action $gpgAction -Trigger $gpgTrigger -Principal $gpgPrincipal `
-        -Settings $gpgSettings -Description 'Launch gpg-agent for the current user at logon.' -Force -ErrorAction Stop | Out-Null
+function Initialize-GpgLogonPolicy {
+    param([Parameter(Mandatory)][string]$GpgconfPath)
+    $homeLines = @(& $GpgconfPath --list-dirs homedir 2>$null)
+    if (-not $?) {
+        throw 'Could not locate the GnuPG home directory.'
+    }
+    $homeValues = @($homeLines | ForEach-Object { ([string]$_).Trim() } |
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if ($homeValues.Count -ne 1 -or -not [IO.Path]::IsPathFullyQualified($homeValues[0])) {
+        throw 'gpgconf did not return one absolute GnuPG home directory.'
+    }
+    $gpgHomePath = [IO.Path]::GetFullPath($homeValues[0])
+    if (-not (Test-Path -LiteralPath $gpgHomePath -PathType Container)) {
+        throw 'The active GnuPG home directory does not exist.'
+    }
+    Set-GpgAgentCachePolicy -Path (Join-Path $gpgHomePath 'gpg-agent.conf')
+}
 
-    $registeredTask = Get-ScheduledTask -TaskName $gpgTaskName -ErrorAction SilentlyContinue
-    if (-not $registeredTask) { throw "Scheduled task '$gpgTaskName' was not found after registration." }
+function Invoke-GpgLogonWarmup {
+    param(
+        [scriptblock]$InvokeNative = {
+            param(
+                [Parameter(Mandatory)][string]$Executable,
+                [string[]]$ArgumentList = @(),
+                [AllowNull()][string]$InputText = $null
+            )
+            $process = [Diagnostics.Process]::new()
+            try {
+                $startInfo = [Diagnostics.ProcessStartInfo]::new()
+                $startInfo.FileName = $Executable
+                $startInfo.UseShellExecute = $false
+                $startInfo.CreateNoWindow = $true
+                $startInfo.RedirectStandardInput = $true
+                $startInfo.RedirectStandardOutput = $true
+                $startInfo.RedirectStandardError = $true
+                foreach ($argument in $ArgumentList) { $startInfo.ArgumentList.Add($argument) }
+                $process.StartInfo = $startInfo
+                if (-not $process.Start()) { throw "Could not start $Executable." }
+                $stdout = $process.StandardOutput.ReadToEndAsync()
+                $stderr = $process.StandardError.ReadToEndAsync()
+                if ($null -ne $InputText) {
+                    $process.StandardInput.Write($InputText)
+                }
+                $process.StandardInput.Close()
+                $process.WaitForExit()
+                return [pscustomobject]@{
+                    ExitCode = $process.ExitCode
+                    Stdout   = $stdout.GetAwaiter().GetResult()
+                    Stderr   = $stderr.GetAwaiter().GetResult()
+                }
+            } finally {
+                $process.Dispose()
+            }
+        },
+        [scriptblock]$TestFile = {
+            param([Parameter(Mandatory)][string]$LiteralPath)
+            Test-Path -LiteralPath $LiteralPath -PathType Leaf
+        }
+    )
+
+    $getGitValue = {
+        param([Parameter(Mandatory)][string]$Name)
+        $native = & $InvokeNative -Executable 'git' -ArgumentList @(
+            'config', '--global', '--get', $Name
+        ) -InputText $null
+        if ([int]$native.ExitCode -notin 0, 1) { throw "Git config read failed for $Name." }
+        $text = ([string]$native.Stdout).Trim()
+        if ($text -match '[\r\n]') { throw "Git config has multiple values for $Name." }
+        [pscustomobject]@{
+            Configured = [int]$native.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($text)
+            Value      = $text
+        }
+    }
+
+    try {
+        $signingKey = & $getGitValue 'user.signingkey'
+        $gpgFormat = & $getGitValue 'gpg.format'
+        $gpgProgramValue = & $getGitValue 'gpg.program'
+        $openPgpProgram = & $getGitValue 'gpg.openpgp.program'
+
+        if (-not $signingKey.Configured -or
+            $signingKey.Value -notmatch '^(?:[0-9A-Fa-f]{40}|[0-9A-Fa-f]{64})!?$') {
+            throw 'No single signing fingerprint is configured.'
+        }
+        if ($gpgFormat.Configured -and $gpgFormat.Value -ine 'openpgp') {
+            throw 'The global Git signing format is not OpenPGP.'
+        }
+        if (-not $gpgProgramValue.Configured -or
+            -not [IO.Path]::IsPathFullyQualified($gpgProgramValue.Value) -or
+            -not (& $TestFile -LiteralPath $gpgProgramValue.Value)) {
+            throw 'The global GPG program is missing or not an absolute file path.'
+        }
+        if ($openPgpProgram.Configured -and (
+                -not [IO.Path]::IsPathFullyQualified($openPgpProgram.Value) -or
+                [IO.Path]::GetFullPath($openPgpProgram.Value) -ine
+                    [IO.Path]::GetFullPath($gpgProgramValue.Value)
+            )) {
+            throw 'The global OpenPGP program conflicts with gpg.program.'
+        }
+
+        $gpgProgram = [IO.Path]::GetFullPath($gpgProgramValue.Value)
+        $gpgconf = Join-Path (Split-Path $gpgProgram -Parent) 'gpgconf.exe'
+        if (-not (& $TestFile -LiteralPath $gpgconf)) {
+            throw 'gpgconf.exe is missing from the GPG installation directory.'
+        }
+        $agentOptions = & $InvokeNative -Executable $gpgconf -ArgumentList @(
+            '--list-options', 'gpg-agent'
+        ) -InputText $null
+        if ([int]$agentOptions.ExitCode -ne 0) {
+            throw 'Could not read gpg-agent options.'
+        }
+        $options = @{}
+        foreach ($line in ([string]$agentOptions.Stdout -split '\r?\n')) {
+            $parts = $line -split ':', 10
+            if ($parts.Count -eq 10) { $options[$parts[0]] = $parts[9] }
+        }
+        if ($options['default-cache-ttl'] -ne '604800' -or
+            $options['max-cache-ttl'] -ne '604800') {
+            throw 'The seven-day GPG cache policy is not active.'
+        }
+        if (-not [string]::IsNullOrWhiteSpace($options['ignore-cache-for-signing']) -and
+            $options['ignore-cache-for-signing'] -ne '0') {
+            throw 'GPG signing cache is disabled.'
+        }
+        if ([string]::IsNullOrWhiteSpace($options['no-allow-external-cache']) -or
+            $options['no-allow-external-cache'] -eq '0') {
+            throw 'External passphrase cache is not disabled.'
+        }
+    } catch {
+        return 20
+    }
+
+    try {
+        $signature = & $InvokeNative -Executable $gpgProgram -ArgumentList @(
+            '--pinentry-mode', 'ask',
+            '--no-tty',
+            '--local-user', $signingKey.Value,
+            '--armor',
+            '--detach-sign',
+            '--output', '-'
+        ) -InputText 'Ci.Environment GPG cache warm-up'
+        if ([int]$signature.ExitCode -ne 0) { return 21 }
+        return 0
+    } catch {
+        return 21
+    }
+}
+
+function New-GpgLogonAction {
+    param([Parameter(Mandatory)][string]$PowerShellPath)
+    if ([string]::IsNullOrWhiteSpace($PowerShellPath)) {
+        throw 'PowerShellPath is required.'
+    }
+    $warmupDefinition = (Get-Command Invoke-GpgLogonWarmup -CommandType Function).Definition
+    $payload = @"
+function Invoke-GpgLogonWarmup {
+$warmupDefinition
+}
+exit ([int](Invoke-GpgLogonWarmup))
+"@
+    $encodedCommand = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($payload))
+    return New-ScheduledTaskAction -Execute $PowerShellPath -Argument (
+        "-NoLogo -NoProfile -NonInteractive -EncodedCommand $encodedCommand"
+    )
+}
+
+function Register-GpgLogonWarmup {
+    param(
+        [Parameter(Mandatory)][string]$Sid,
+        [Parameter(Mandatory)][string]$PowerShellPath,
+        [Parameter(Mandatory)][string]$GpgconfPath
+    )
+    Initialize-GpgLogonPolicy -GpgconfPath $GpgconfPath
+    $taskName = 'StartGpgAgentAtLogon'
+    $action = New-GpgLogonAction -PowerShellPath $PowerShellPath
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $Sid
+    $trigger.Delay = 'PT30S'
+    $principal = New-ScheduledTaskPrincipal -UserId $Sid -LogonType Interactive -RunLevel Limited
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+        -StartWhenAvailable -MultipleInstances IgnoreNew
+    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal `
+        -Settings $settings -Description 'Warm the configured Git GPG signing key after the user logs on.' `
+        -Force -ErrorAction Stop | Out-Null
+
+    $registeredTask = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+    if (-not $registeredTask) { throw "Scheduled task '$taskName' was not found after registration." }
     $registeredActions = @($registeredTask.Actions)
     if ($registeredActions.Count -ne 1 -or
-        [IO.Path]::GetFullPath($registeredActions[0].Execute) -ine [IO.Path]::GetFullPath($gpgconf) -or
-        $registeredActions[0].Arguments -ne '--launch gpg-agent') {
-        throw "Scheduled task '$gpgTaskName' action did not match the requested gpgconf command."
+        [IO.Path]::GetFullPath($registeredActions[0].Execute) -ine
+            [IO.Path]::GetFullPath($PowerShellPath) -or
+        $registeredActions[0].Arguments -ne $action.Arguments) {
+        throw "Scheduled task '$taskName' action did not match the requested PowerShell command."
     }
-    if ((Resolve-IdentitySid -Identity $registeredTask.Principal.UserId) -ne $currentSid -or
+    if ((Resolve-IdentitySid -Identity $registeredTask.Principal.UserId) -ne $Sid -or
         [string]$registeredTask.Principal.LogonType -ne 'Interactive' -or
         [string]$registeredTask.Principal.RunLevel -ne 'Limited') {
-        throw "Scheduled task '$gpgTaskName' principal did not verify as the current interactive limited user."
+        throw "Scheduled task '$taskName' principal did not verify as the interactive limited user."
     }
-    $triggerSids = @($registeredTask.Triggers | ForEach-Object { Resolve-IdentitySid -Identity $_.UserId })
-    if ($triggerSids -notcontains $currentSid) {
-        throw "Scheduled task '$gpgTaskName' has no logon trigger for the current SID."
+    $registeredTriggers = @($registeredTask.Triggers)
+    if ($registeredTriggers.Count -ne 1) {
+        throw "Scheduled task '$taskName' must have exactly one trigger."
     }
+    $registeredTrigger = $registeredTriggers[0]
+    $isLogonTrigger = if ($null -ne $registeredTrigger.PSObject.Properties['AtLogOn']) {
+        [bool]$registeredTrigger.AtLogOn
+    } else {
+        [string]$registeredTrigger.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger'
+    }
+    if (-not $isLogonTrigger -or
+        (Resolve-IdentitySid -Identity $registeredTrigger.UserId) -ne $Sid -or
+        [string]$registeredTrigger.Delay -ne 'PT30S') {
+        throw "Scheduled task '$taskName' logon trigger did not verify with a PT30S delay."
+    }
+    if ([string]$registeredTask.Settings.MultipleInstances -ne 'IgnoreNew') {
+        throw "Scheduled task '$taskName' did not reject duplicate instances."
+    }
+    return $registeredTask
+}
 
-    # Run it now under the task's own (non-elevated, Limited) principal so the agent starts in the
-    # same context it will use at logon, without waiting for the next sign-in.
-    $previousRunTime = (Get-ScheduledTaskInfo -TaskName $gpgTaskName -ErrorAction Stop).LastRunTime
-    Start-ScheduledTask -TaskName $gpgTaskName -ErrorAction Stop
-    $deadline = (Get-Date).AddSeconds(15)
-    do {
-        Start-Sleep -Milliseconds 250
-        $registeredTask = Get-ScheduledTask -TaskName $gpgTaskName -ErrorAction Stop
-        $taskInfo = Get-ScheduledTaskInfo -TaskName $gpgTaskName -ErrorAction Stop
-        $runFinished = $taskInfo.LastRunTime -gt $previousRunTime -and [string]$registeredTask.State -ne 'Running'
-    } while (-not $runFinished -and (Get-Date) -lt $deadline)
-    if (-not $runFinished) { throw "Scheduled task '$gpgTaskName' did not finish within 15 seconds." }
-    if ([int]$taskInfo.LastTaskResult -ne 0) {
-        throw "Scheduled task '$gpgTaskName' finished with result $($taskInfo.LastTaskResult)."
+try {
+    $currentSid = ([Security.Principal.WindowsIdentity]::GetCurrent()).User.Value
+    $powerShellPath = Join-Path $PSHOME 'pwsh.exe'
+    if (-not (Test-Path -LiteralPath $powerShellPath -PathType Leaf)) {
+        throw "PowerShell 7 executable was not found at '$powerShellPath'."
     }
-    Show-Success -Message "gpg-agent task '$gpgTaskName' is registered, verified for SID $currentSid, and completed successfully now."
+    $configuredGpgProgram = (& git config --global --get gpg.program 2>$null | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or -not [IO.Path]::IsPathFullyQualified($configuredGpgProgram) -or
+        -not (Test-Path -LiteralPath $configuredGpgProgram -PathType Leaf)) {
+        throw 'The global Git gpg.program is missing or invalid. Re-run Step 3 before Step 4.'
+    }
+    $gpgconf = Join-Path (Split-Path $configuredGpgProgram -Parent) 'gpgconf.exe'
+    if (-not (Test-Path -LiteralPath $gpgconf -PathType Leaf)) {
+        throw "gpgconf.exe was not found beside '$configuredGpgProgram'."
+    }
+    Register-GpgLogonWarmup -Sid $currentSid -PowerShellPath $powerShellPath -GpgconfPath $gpgconf | Out-Null
+    Show-Success -Message "GPG logon task 'StartGpgAgentAtLogon' is registered for SID $currentSid; Pinentry starts 30 seconds after the next logon if the key is locked."
 } catch {
-    Add-StepWarning -Item 'StartGpgAgentAtLogon' -Message "Failed to set up gpg-agent auto-start: $($_.Exception.Message)"
+    Add-StepWarning -Item 'StartGpgAgentAtLogon' -Message "Failed to set up GPG logon warm-up: $($_.Exception.Message)"
 }
 
 # [3/9] Install Visual Studio extensions — powerful hosts only (they require VS Enterprise,
