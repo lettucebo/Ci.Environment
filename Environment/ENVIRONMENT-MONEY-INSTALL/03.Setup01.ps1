@@ -1727,21 +1727,44 @@ SETX LC_ALL C.UTF-8 /M
 ## https://blog.puckwang.com/post/2019/sign_git_commit_with_gpg/
 ## gpg --import .\pgp-private-keys.asc
 
+function Set-GpgAgentCachePolicy {
+    param([Parameter(Mandatory)][string]$Path)
+    $existing = if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        [IO.File]::ReadAllText($Path)
+    } else {
+        ''
+    }
+    $lines = @($existing -split '\r?\n' | Where-Object {
+        $_ -notmatch '^\s*(?:default-cache-ttl|max-cache-ttl|no-allow-external-cache)(?:\s|$)'
+    })
+    $contentLineCount = $lines.Count
+    while ($contentLineCount -gt 0 -and [string]::IsNullOrWhiteSpace($lines[$contentLineCount - 1])) {
+        $contentLineCount--
+    }
+    $lines = if ($contentLineCount -eq 0) {
+        @()
+    } else {
+        @($lines[0..($contentLineCount - 1)])
+    }
+    $lines += @(
+        'default-cache-ttl 604800',
+        'max-cache-ttl 604800',
+        'no-allow-external-cache'
+    )
+    $updated = ($lines -join [Environment]::NewLine) + [Environment]::NewLine
+    if ($existing -ceq $updated) { return }
+    $directory = Split-Path -Parent $Path
+    if (-not (Test-Path -LiteralPath $directory -PathType Container)) {
+        New-Item -ItemType Directory -Path $directory -Force | Out-Null
+    }
+    [IO.File]::WriteAllText($Path, $updated, [Text.UTF8Encoding]::new($false))
+}
+
 ## gpg config
 Show-Info -Message "Add GPG config" -Emoji "🔐"
 $env:UserName
-$gpgConfContnet = 
-@'
-default-cache-ttl 604800
-max-cache-ttl 604800
-'@
 $gpgPath = "C:\Users\${env:username}\AppData\Roaming\gnupg\gpg-agent.conf"
-if (!(Test-Path $gpgPath)) { New-Item -Path $gpgPath -Force | Out-Null }
-# Idempotent: only append if the cache-ttl settings aren't already present (avoids duplicates on re-run).
-$existingGpgConf = Get-Content -Path $gpgPath -Raw -ErrorAction SilentlyContinue
-if ($existingGpgConf -notmatch 'default-cache-ttl') {
-    Add-Content -Path $gpgPath -Value $gpgConfContnet
-}
+Set-GpgAgentCachePolicy -Path $gpgPath
 Show-Success -Message "Git and GPG configured."
 
 ## Install .NET Core Tools

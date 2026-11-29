@@ -123,7 +123,7 @@ iex (Invoke-RestMethod 'https://raw.githubusercontent.com/lettucebo/Ci.Environme
 
 ### 步驟 4：附加工具
 
-安裝附加開發工具與設定。
+安裝附加開發工具與設定。下次登入桌面時，專用的使用者排程會延遲 30 秒，並在 Git 簽署金鑰鎖定時開啟 Gpg4win Pinentry。密碼最多由 `gpg-agent` 記憶七天，外部密碼快取已停用；安裝時只註冊排程，不會執行。
 
 [開啟 `04.Setup02.ps1`](./Environment/ENVIRONMENT-MONEY-INSTALL/04.Setup02.ps1)
 
