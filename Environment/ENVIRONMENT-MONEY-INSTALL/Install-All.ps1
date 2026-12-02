@@ -19,7 +19,8 @@
 #   its content elevated.
 # - The orchestrator owns reboots (the per-step shutdown in 00/01/03 is suppressed when
 #   $env:CI_ENV_ORCHESTRATED='1'). After each step it reboots when the step forces it (00 = optional
-#   features/WSL2, 03 = Visual Studio / Hyper-V - both genuinely need it) OR when Test-RebootPending
+#   features/WSL2, 03 = Visual Studio / Hyper-V / Windows Sandbox - both steps genuinely need it) OR when
+#   Test-RebootPending
 #   is true. So a second Windows Update pass that installs nothing simply continues. PATH/env is
 #   refreshed between steps so a step that continues without a reboot still sees new tools. A
 #   boot-time barrier guarantees the next step never runs until the requested reboot actually happened.
@@ -66,8 +67,9 @@ $ResultAwareSteps = @('00.PreConfig.ps1', '02.Driver.ps1', '03.Setup01.ps1', '04
 
 # Ordered pipeline. 01 appears twice (two Windows Update passes). RequiresPwsh7=$false only for the
 # PS7 bootstrap (00). ForceReboot=$true means "always reboot after this step": 00 enables optional
-# features / WSL2 and 03 installs Visual Studio / Hyper-V, both of which genuinely need a reboot and
-# whose reboot-required signal is not always in the registry. Every other step reboots only when
+# features / WSL2 and 03 installs Visual Studio / Hyper-V / Windows Sandbox; both steps genuinely
+# need a reboot, and their reboot-required signal is not always in the registry. Every other step
+# reboots only when
 # Test-RebootPending reports one (so a fruitless 2nd Windows Update pass does not reboot).
 $Pipeline = @(
     @{ Name = '00.PreConfig.ps1';      RequiresPwsh7 = $false; ForceReboot = $true  },
