@@ -1974,8 +1974,7 @@ try {
     $featuresSucceeded = $false
 }
 
-# Enable Hyper-V and Windows Sandbox — powerful hosts only (heavy virtualization; WSL2 works
-# without full Hyper-V, so thin-and-light laptops keep WSL2 but skip these).
+# Enable full Hyper-V on powerful hosts only. WSL2 does not require the full Hyper-V role.
 if ($isPowerfulPc) {
     Show-Info -Message "Enable Hyper-V" -Emoji "🖥️"
     try {
@@ -1984,16 +1983,17 @@ if ($isPowerfulPc) {
         Add-StepWarning -Item 'Microsoft-Hyper-V' -Message "Failed to enable Hyper-V: $($_.Exception.Message)"
         $featuresSucceeded = $false
     }
-
-    Show-Info -Message "Enable Sandbox" -Emoji "📦"
-    try {
-        Enable-WindowsOptionalFeature -Online -NoRestart -FeatureName Containers-DisposableClientVM -All -ErrorAction Stop
-    } catch {
-        Add-StepWarning -Item 'Containers-DisposableClientVM' -Message "Failed to enable Sandbox: $($_.Exception.Message)"
-        $featuresSucceeded = $false
-    }
 } else {
-    Show-Info -Message "Thin-and-light host; skipping Hyper-V and Windows Sandbox (WSL2 stays enabled)." -Emoji "🪶"
+    Show-Info -Message "Thin-and-light host; skipping full Hyper-V (WSL2 stays enabled; Windows Sandbox is enabled separately)." -Emoji "🪶"
+}
+
+# Windows Sandbox is required on every host. -All enables only the dependencies needed by Sandbox.
+Show-Info -Message "Enable Sandbox" -Emoji "📦"
+try {
+    Enable-WindowsOptionalFeature -Online -NoRestart -FeatureName Containers-DisposableClientVM -All -ErrorAction Stop
+} catch {
+    Add-StepWarning -Item 'Containers-DisposableClientVM' -Message "Failed to enable Sandbox: $($_.Exception.Message)"
+    $featuresSucceeded = $false
 }
 if ($featuresSucceeded) {
     Show-Success -Message "Windows optional features enabled."

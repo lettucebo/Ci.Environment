@@ -15,14 +15,106 @@ function Get-InstallerBlock {
     $definition = @($ast.FindAll({
             param($node)
             $node -is [Management.Automation.Language.ScriptBlockAst] -and
+            -not [object]::ReferenceEquals($node, $ast) -and
             $node.Extent.Text.Contains($Marker)
         }, $true)) | Sort-Object { $_.Extent.Text.Length } | Select-Object -First 1
     if (-not $definition) { throw "FAIL: expected an installer block containing '$Marker'" }
     $definition.GetScriptBlock()
 }
 
+function Get-TopLevelSectionStatements {
+    param(
+        [Parameter(Mandatory)][string]$StartMarker,
+        [Parameter(Mandatory)][string]$EndMarker
+    )
+
+    $statements = @($ast.EndBlock.Statements)
+    $startIndexes = @()
+    $endIndexes = @()
+    for ($index = 0; $index -lt $statements.Count; $index++) {
+        $text = $statements[$index].Extent.Text
+        if ($text.Contains('Show-Section') -and $text.Contains($StartMarker)) {
+            $startIndexes += $index
+        }
+        if ($text.Contains('Show-Section') -and $text.Contains($EndMarker)) {
+            $endIndexes += $index
+        }
+    }
+
+    if ($startIndexes.Count -ne 1) {
+        throw "FAIL: expected one top-level '$StartMarker' marker; found $($startIndexes.Count)"
+    }
+    if ($endIndexes.Count -ne 1) {
+        throw "FAIL: expected one top-level '$EndMarker' marker; found $($endIndexes.Count)"
+    }
+    if ($startIndexes[0] -ge $endIndexes[0]) {
+        throw "FAIL: top-level section '$StartMarker' does not precede '$EndMarker'"
+    }
+
+    $sectionStatements = @($statements[$startIndexes[0]..($endIndexes[0] - 1)])
+    $sectionText = ($sectionStatements | ForEach-Object { $_.Extent.Text }) -join "`r`n"
+    foreach ($requiredToken in @('TelnetClient', 'Microsoft-Hyper-V', 'Containers-DisposableClientVM')) {
+        if (-not $sectionText.Contains($requiredToken)) {
+            throw "FAIL: extracted section '$StartMarker' is missing '$requiredToken'"
+        }
+    }
+    foreach ($forbiddenToken in @(
+        'shutdown.exe',
+        'Install-WingetPackage',
+        'Install-ChocoPackage',
+        'Stop-Process'
+    )) {
+        if ($sectionText.Contains($forbiddenToken)) {
+            throw "FAIL: extracted section '$StartMarker' unexpectedly contains '$forbiddenToken'"
+        }
+    }
+
+    $sectionTokens = $null
+    $sectionErrors = $null
+    $sectionAst = [Management.Automation.Language.Parser]::ParseInput(
+        $sectionText,
+        [ref]$sectionTokens,
+        [ref]$sectionErrors
+    )
+    if ($sectionErrors.Count) {
+        throw "FAIL: parser errors in extracted section '$StartMarker'"
+    }
+
+    $allowedCommands = @(
+        'Show-Section',
+        'Show-Info',
+        'Show-Success',
+        'Show-Warning',
+        'Enable-WindowsOptionalFeature',
+        'Add-StepWarning'
+    )
+    $commands = @($sectionAst.FindAll({
+            param($node)
+            $node -is [Management.Automation.Language.CommandAst]
+        }, $true))
+    foreach ($command in $commands) {
+        $commandName = $command.GetCommandName()
+        if ([string]::IsNullOrWhiteSpace($commandName) -or $allowedCommands -notcontains $commandName) {
+            throw "FAIL: extracted section '$StartMarker' contains unmocked command '$($command.Extent.Text)'"
+        }
+    }
+
+    $memberInvocations = @($sectionAst.FindAll({
+            param($node)
+            $node -is [Management.Automation.Language.InvokeMemberExpressionAst]
+        }, $true))
+    if ($memberInvocations.Count) {
+        throw "FAIL: extracted section '$StartMarker' contains unmocked member invocation '$($memberInvocations[0].Extent.Text)'"
+    }
+
+    $sectionAst.GetScriptBlock()
+}
+
 $quickAccessBlock = Get-InstallerBlock -Marker 'FileExplorer.QuickAccessCleanup'
 $serviceManagerBlock = Get-InstallerBlock -Marker 'Microsoft.Update.ServiceManager'
+$optionalFeaturesBlock = Get-TopLevelSectionStatements `
+    -StartMarker 'Enable Windows Optional Features' `
+    -EndMarker 'Configure VPN and Network Settings'
 $meetNowWrite = @($ast.FindAll({
         param($node)
         $node -is [Management.Automation.Language.PipelineAst] -and
@@ -41,6 +133,21 @@ function Show-Success {
     $script:successMessages += $Message
 }
 
+function Show-Section {
+    param([string]$Message, [string]$Emoji, [string]$Color)
+    $script:sectionMessages += $Message
+}
+
+function Show-Info {
+    param([string]$Message, [string]$Emoji, [string]$Color)
+    $script:infoMessages += $Message
+}
+
+function Show-Warning {
+    param([string]$Message, [string]$Emoji)
+    $script:summaryWarnings += $Message
+}
+
 function Add-StepWarning {
     param(
         [Parameter(Mandatory)][string]$Item,
@@ -48,6 +155,54 @@ function Add-StepWarning {
         [string]$Status = 'failed'
     )
     $script:warnings += [ordered]@{ Item = $Item; Message = $Message; Status = $Status }
+}
+
+function Enable-WindowsOptionalFeature {
+    [CmdletBinding()]
+    param(
+        [switch]$Online,
+        [switch]$NoRestart,
+        [Parameter(Mandatory)][string]$FeatureName,
+        [switch]$All
+    )
+
+    $script:featureCalls += [ordered]@{
+        FeatureName = $FeatureName
+        Online      = $Online.IsPresent
+        NoRestart   = $NoRestart.IsPresent
+        All         = $All.IsPresent
+        ErrorAction = [string]$PSBoundParameters['ErrorAction']
+    }
+    if ($script:failedFeatures -contains $FeatureName) {
+        throw "fixture feature failure: $FeatureName"
+    }
+}
+
+function Invoke-OptionalFeaturesFixture {
+    param(
+        [Parameter(Mandatory)][bool]$IsPowerfulPc,
+        [string[]]$FailedFeatures = @()
+    )
+
+    $script:featureCalls = @()
+    $script:failedFeatures = @($FailedFeatures)
+    $script:sectionMessages = @()
+    $script:infoMessages = @()
+    $script:successMessages = @()
+    $script:summaryWarnings = @()
+    $script:warnings = @()
+    $isPowerfulPc = $IsPowerfulPc
+
+    $output = @(& $optionalFeaturesBlock)
+    [pscustomobject]@{
+        Output          = $output
+        FeatureCalls    = @($script:featureCalls)
+        SectionMessages = @($script:sectionMessages)
+        InfoMessages    = @($script:infoMessages)
+        Successes       = @($script:successMessages)
+        SummaryWarnings = @($script:summaryWarnings)
+        Warnings        = @($script:warnings)
+    }
 }
 
 function Start-Sleep {
@@ -366,6 +521,69 @@ Invoke-Test -Name 'HideSCAMeetNow creates a missing key as REG_DWORD 1' -Test {
     } finally {
         Remove-Item -LiteralPath $providerPath -Force -ErrorAction SilentlyContinue
     }
+}
+
+Invoke-Test -Name 'Thin host enables Windows Sandbox without full Hyper-V' -Test {
+    $result = Invoke-OptionalFeaturesFixture -IsPowerfulPc $false
+    Assert -Condition ($result.Output.Count -eq 0) -Message 'optional feature fixture must not emit raw output'
+    Assert -Condition (($result.FeatureCalls | ForEach-Object FeatureName) -join ',' -eq
+        'TelnetClient,Containers-DisposableClientVM') `
+        -Message 'thin host must enable Telnet and Windows Sandbox but not full Hyper-V'
+    Assert -Condition ($result.FeatureCalls[0].All -eq $false) `
+        -Message 'TelnetClient must preserve its existing no-All invocation'
+    Assert -Condition ($result.FeatureCalls[1].Online -and $result.FeatureCalls[1].NoRestart -and
+        $result.FeatureCalls[1].All) -Message 'Sandbox must use -Online -NoRestart -All'
+    Assert -Condition ($result.FeatureCalls[1].ErrorAction -eq 'Stop') `
+        -Message 'Sandbox failures must be terminating'
+    Assert -Condition ($result.InfoMessages -contains
+        'Thin-and-light host; skipping full Hyper-V (WSL2 stays enabled; Windows Sandbox is enabled separately).') `
+        -Message 'thin host output must explain that only full Hyper-V is skipped'
+    Assert -Condition ($result.Successes.Count -eq 1 -and $result.SummaryWarnings.Count -eq 0) `
+        -Message 'successful thin-host feature enablement must report success'
+    Assert -Condition ($result.Warnings.Count -eq 0) -Message 'successful thin-host run must not warn'
+}
+
+Invoke-Test -Name 'Powerful host enables full Hyper-V and Windows Sandbox' -Test {
+    $result = Invoke-OptionalFeaturesFixture -IsPowerfulPc $true
+    Assert -Condition (($result.FeatureCalls | ForEach-Object FeatureName) -join ',' -eq
+        'TelnetClient,Microsoft-Hyper-V,Containers-DisposableClientVM') `
+        -Message 'powerful host must enable Telnet, full Hyper-V, and Windows Sandbox in order'
+    Assert -Condition ($result.FeatureCalls[1].Online -and $result.FeatureCalls[1].NoRestart -and
+        $result.FeatureCalls[1].All) -Message 'Hyper-V must preserve -Online -NoRestart -All'
+    Assert -Condition ($result.FeatureCalls[1].ErrorAction -eq 'Stop') `
+        -Message 'Hyper-V failures must be terminating'
+    Assert -Condition ($result.FeatureCalls[2].All) -Message 'Sandbox must preserve -All'
+    Assert -Condition ($result.Successes.Count -eq 1 -and $result.SummaryWarnings.Count -eq 0) `
+        -Message 'successful powerful-host feature enablement must report success'
+    Assert -Condition ($result.Warnings.Count -eq 0) -Message 'successful powerful-host run must not warn'
+}
+
+Invoke-Test -Name 'Sandbox failure is reported on a thin host' -Test {
+    $result = Invoke-OptionalFeaturesFixture `
+        -IsPowerfulPc $false `
+        -FailedFeatures 'Containers-DisposableClientVM'
+    Assert -Condition (($result.FeatureCalls | ForEach-Object FeatureName) -join ',' -eq
+        'TelnetClient,Containers-DisposableClientVM') `
+        -Message 'Sandbox failure must happen after the normal thin-host feature attempt'
+    Assert -Condition ($result.Warnings.Count -eq 1 -and
+        $result.Warnings[0].Item -eq 'Containers-DisposableClientVM') `
+        -Message 'Sandbox failure must produce one item-specific warning'
+    Assert -Condition ($result.Successes.Count -eq 0 -and $result.SummaryWarnings.Count -eq 1) `
+        -Message 'Sandbox failure must end with a summary warning, not success'
+}
+
+Invoke-Test -Name 'Hyper-V failure does not prevent Windows Sandbox enablement' -Test {
+    $result = Invoke-OptionalFeaturesFixture `
+        -IsPowerfulPc $true `
+        -FailedFeatures 'Microsoft-Hyper-V'
+    Assert -Condition (($result.FeatureCalls | ForEach-Object FeatureName) -join ',' -eq
+        'TelnetClient,Microsoft-Hyper-V,Containers-DisposableClientVM') `
+        -Message 'Hyper-V failure must not prevent the following Sandbox attempt'
+    Assert -Condition ($result.Warnings.Count -eq 1 -and
+        $result.Warnings[0].Item -eq 'Microsoft-Hyper-V') `
+        -Message 'isolated Hyper-V failure must produce its own warning'
+    Assert -Condition ($result.Successes.Count -eq 0 -and $result.SummaryWarnings.Count -eq 1) `
+        -Message 'Hyper-V failure must end with a summary warning, not success'
 }
 
 Write-Host 'PASS: Windows feature regression suite'
