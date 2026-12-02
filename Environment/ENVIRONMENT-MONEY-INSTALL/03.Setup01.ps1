@@ -688,11 +688,101 @@ Show-Section -Message "Set Windows Feature" -Emoji "🪟" -Color "Green"
 
 # Unpin unnecessary items in Quick Access
 Show-Info -Message "Unpinning unnecessary items in Quick Access..." -Emoji "📂"
-$QuickAccess = new-object -com shell.application
-$Results=$QuickAccess.Namespace("shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}").Items()
-$DeleteDefaultItems = @("Documents","Pictures","Videos","Music")
-($Results| where {$_.name -in $DeleteDefaultItems}).InvokeVerb("unpinfromhome")
-Show-Success -Message "Quick Access cleaned."
+& {
+    $quickAccess = $null
+    try {
+        $resolvedDefaultPaths = @(
+            foreach ($folder in 'MyDocuments', 'MyPictures', 'MyVideos', 'MyMusic') {
+                [Environment]::GetFolderPath($folder, [Environment+SpecialFolderOption]::DoNotVerify)
+            }
+        ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+            ForEach-Object { $_.TrimEnd('\') }
+        $seenDefaultPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $deleteDefaultPaths = @(
+            foreach ($path in $resolvedDefaultPaths) {
+                if ($seenDefaultPaths.Add($path)) { $path }
+            }
+        )
+        if (-not $deleteDefaultPaths) { throw 'No default Known Folder paths could be resolved.' }
+
+        $quickAccess = New-Object -ComObject shell.application -ErrorAction Stop
+        $quickAccessNamespace = 'shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}'
+        $getPinState = {
+            param([string]$TargetPath)
+
+            $pinnedItems = @()
+            $stateErrors = @()
+            try {
+                $namespace = $quickAccess.Namespace($quickAccessNamespace)
+                if ($null -eq $namespace) { throw 'Quick Access namespace is unavailable.' }
+                $items = $namespace.Items()
+                if ($null -eq $items) { throw 'Quick Access items are unavailable.' }
+                foreach ($entry in $items) {
+                    if ($null -eq $entry) {
+                        $stateErrors += 'Quick Access returned a null item.'
+                        continue
+                    }
+                    $path = $null
+                    $pathError = 'Item path is empty.'
+                    try { $path = [string]$entry.Path } catch { $pathError = $_.Exception.Message }
+                    if (-not [string]::IsNullOrWhiteSpace($path) -and
+                        -not [string]::Equals(
+                            $path.TrimEnd('\'),
+                            $TargetPath,
+                            [StringComparison]::OrdinalIgnoreCase
+                        )) { continue }
+                    try {
+                        $isPinned = $entry.ExtendedProperty('System.Home.IsPinned')
+                        if ($isPinned -isnot [bool]) { throw 'Pin state is not Boolean.' }
+                        if ($isPinned) {
+                            if ([string]::IsNullOrWhiteSpace($path)) { throw "Pinned item has an unreadable path: $pathError" }
+                            $pinnedItems += $entry
+                        }
+                    } catch {
+                        $stateErrors += $_.Exception.Message
+                    }
+                }
+            } catch {
+                $stateErrors += $_.Exception.Message
+            }
+            [pscustomobject]@{ PinnedItems = $pinnedItems; Errors = $stateErrors }
+        }
+
+        $unpinErrors = @()
+        foreach ($targetPath in $deleteDefaultPaths) {
+            $state = & $getPinState $targetPath
+            if ($state.Errors.Count) { $unpinErrors += "${targetPath}: $($state.Errors -join '; ')" }
+            if ($state.PinnedItems.Count -eq 0) { continue }
+            foreach ($entry in $state.PinnedItems) {
+                try { $null = $entry.InvokeVerb('unpinfromhome') } catch {
+                    $unpinErrors += "Could not unpin '${targetPath}': $($_.Exception.Message)"
+                }
+            }
+            # Shell verbs return no status and may update the pin list asynchronously.
+            for ($attempt = 0; $attempt -lt 20; $attempt++) {
+                Start-Sleep -Milliseconds 150
+                $state = & $getPinState $targetPath
+                if ($state.PinnedItems.Count -eq 0 -and $state.Errors.Count -eq 0) { break }
+            }
+            if ($state.Errors.Count) {
+                $unpinErrors += "Could not verify '${targetPath}': $($state.Errors -join '; ')"
+            } elseif ($state.PinnedItems.Count) {
+                $unpinErrors += "Folder is still pinned: $targetPath"
+            }
+        }
+        if ($unpinErrors.Count) {
+            Add-StepWarning -Item 'FileExplorer.QuickAccessCleanup' -Message "Quick Access cleanup could not be verified: $($unpinErrors -join '; ')"
+        } else {
+            Show-Success -Message "Quick Access cleaned."
+        }
+    } catch {
+        Add-StepWarning -Item 'FileExplorer.QuickAccessCleanup' -Message "Could not clean Quick Access: $($_.Exception.Message)"
+    } finally {
+        if ($null -ne $quickAccess) {
+            try { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($quickAccess) } catch { }
+        }
+    }
+}
 
 # Change Explorer home screen back to "This PC"
 Show-Info -Message "Setting Explorer home to 'This PC'..." -Emoji "🖥️"
@@ -714,7 +804,7 @@ Set-ItemProperty -Path HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer 
 Set-ItemProperty -Path HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced -Name MultiTaskingAltTabFilter -Type DWord -Value 3
 
 # Remove Meet Now button
-Set-ItemProperty -Path HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer -Name HideSCAMeetNow -Type DWord -Value 1
+[microsoft.win32.registry]::SetValue("HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer", "HideSCAMeetNow", 1, [Microsoft.Win32.RegistryValueKind]::DWord)
 
 # Remove Teams icon from Taskbar
 [microsoft.win32.registry]::SetValue("HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Windows Chat", "ChatIcon", 3)
@@ -735,9 +825,18 @@ Set-ItemProperty -Path HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\
 [microsoft.win32.registry]::SetValue("HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders", "{EDC0FE71-98D8-4F4A-B920-C8DC133CB165}", "%UserProfile%\Downloads\ScreenRecordings")
 
 # Set receive update for other Microsoft product
-$ServiceManager = New-Object -ComObject "Microsoft.Update.ServiceManager"
-$ServiceManager.ClientApplicationID = "My App"
-$ServiceManager.AddService2("7971f918-a847-4430-9279-4a52d1efe18d",7,"")
+& {
+    $serviceManager = $null
+    try {
+        $serviceManager = New-Object -ComObject "Microsoft.Update.ServiceManager" -ErrorAction Stop
+        $serviceManager.ClientApplicationID = "My App"
+        $null = $serviceManager.AddService2("7971f918-a847-4430-9279-4a52d1efe18d", 7, "")
+    } finally {
+        if ($null -ne $serviceManager) {
+            try { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($serviceManager) } catch { }
+        }
+    }
+}
 
 # Set Windows Theme to Dark Mode and Configure Accent Color
 Show-Section -Message "Set Windows Theme to Dark Mode" -Emoji "🎨" -Color "Magenta"
