@@ -154,6 +154,128 @@ function Invoke-NativeCommandWithExitCode {
     }
 }
 
+function Test-WindowsTerminalPackageInUse {
+    $taskListPath = Join-Path $env:SystemRoot 'System32\tasklist.exe'
+    if (-not (Test-Path -LiteralPath $taskListPath)) {
+        throw "tasklist.exe was not found at $taskListPath."
+    }
+
+    $taskList = Invoke-NativeCommandWithExitCode -Command {
+        & $taskListPath /apps /fo csv /nh 2>$null
+    }
+    if ($taskList.ExitCode -ne 0) {
+        throw "tasklist.exe exited $($taskList.ExitCode) while checking Appx processes."
+    }
+
+    $lines = @($taskList.Output | Where-Object {
+        -not [string]::IsNullOrWhiteSpace([string]$_)
+    })
+    if ($lines.Count -eq 0) { throw 'tasklist.exe returned no Appx process rows.' }
+
+    $processes = @($lines | ConvertFrom-Csv -Header 'ImageName', 'PID', 'MemoryUsage', 'PackageName')
+    if ($processes.Count -ne $lines.Count -or @($processes | Where-Object {
+        -not (($_.PID -as [int]) -and $_.PackageName)
+    }).Count -gt 0) {
+        throw 'tasklist.exe returned malformed Appx process rows.'
+    }
+    $unresolvedTerminal = $processes | Where-Object {
+        $_.ImageName -match '^(WindowsTerminal|OpenConsole|wt|wta|wtai|wtcli)\.exe' -and
+        [string]$_.PackageName -notlike '*_*'
+    } | Select-Object -First 1
+    if ($unresolvedTerminal) {
+        throw "Could not resolve the Appx package for process '$($unresolvedTerminal.ImageName)'."
+    }
+
+    return $null -ne ($processes | Where-Object {
+        [string]$_.PackageName -like 'Microsoft.WindowsTerminal_*'
+    } | Select-Object -First 1)
+}
+
+function Remove-MicrosoftWindowsTerminal {
+    param([Parameter(Mandatory)][bool]$DefaultTerminalVerified)
+
+    try {
+        $installedPackages = @(Get-AppxPackage -Name 'Microsoft.WindowsTerminal' -ErrorAction Stop)
+        $provisionedPackages = @(Get-AppxProvisionedPackage -Online -ErrorAction Stop |
+            Where-Object { $_.DisplayName -eq 'Microsoft.WindowsTerminal' })
+    } catch {
+        Add-StepWarning -Item 'WindowsTerminal.Remove' -Message "Could not query Microsoft Windows Terminal packages: $($_.Exception.Message)"
+        return
+    }
+
+    if ($installedPackages.Count -eq 0 -and $provisionedPackages.Count -eq 0) {
+        Show-Info -Message "Microsoft Windows Terminal is already removed; skipping." -Emoji "⏭️"
+        return
+    }
+    if (-not $DefaultTerminalVerified) {
+        Add-StepWarning -Item 'WindowsTerminal.Remove' -Status 'manual_action_required' -Message "Microsoft Windows Terminal was left installed because Intelligent Terminal did not verify as the default terminal application. Close Windows Terminal, resolve the default-terminal warning, and rerun Step 3."
+        return
+    }
+
+    try {
+        $windowsTerminalInUse = Test-WindowsTerminalPackageInUse
+    } catch {
+        Add-StepWarning -Item 'WindowsTerminal.Remove' -Status 'manual_action_required' -Message "Could not safely determine whether Microsoft Windows Terminal is running: $($_.Exception.Message). Close it, then rerun Step 3 to remove it."
+        return
+    }
+    if ($windowsTerminalInUse) {
+        Add-StepWarning -Item 'WindowsTerminal.Remove' -Status 'manual_action_required' -Message "Microsoft Windows Terminal is still running; it was left installed to avoid interrupting the current session. Close it, then rerun Step 3 to remove it."
+        return
+    }
+
+    try {
+        $settingsBackupDir = Join-Path $env:LOCALAPPDATA 'CiEnvironment\Backups'
+        foreach ($package in $installedPackages) {
+            if ([string]::IsNullOrWhiteSpace([string]$package.PackageFamilyName)) {
+                throw "The Microsoft Windows Terminal package is missing PackageFamilyName."
+            }
+            $settingsPath = Join-Path $env:LOCALAPPDATA "Packages\$($package.PackageFamilyName)\LocalState\settings.json"
+            if (-not (Test-Path -LiteralPath $settingsPath -PathType Leaf)) { continue }
+
+            [IO.Directory]::CreateDirectory($settingsBackupDir) | Out-Null
+            $settingsBackupPath = Join-Path $settingsBackupDir 'WindowsTerminal-settings.json'
+            $sourceHash = (Get-FileHash -LiteralPath $settingsPath -Algorithm SHA256 -ErrorAction Stop).Hash
+            if (Test-Path -LiteralPath $settingsBackupPath -PathType Leaf) {
+                $backupHash = (Get-FileHash -LiteralPath $settingsBackupPath -Algorithm SHA256 -ErrorAction Stop).Hash
+                if ($backupHash -ne $sourceHash) {
+                    $settingsBackupPath = Join-Path $settingsBackupDir "WindowsTerminal-settings-$([guid]::NewGuid().ToString('N')).json"
+                }
+            }
+            if (-not (Test-Path -LiteralPath $settingsBackupPath -PathType Leaf)) {
+                Copy-Item -LiteralPath $settingsPath -Destination $settingsBackupPath -ErrorAction Stop
+            }
+            $backupHash = (Get-FileHash -LiteralPath $settingsBackupPath -Algorithm SHA256 -ErrorAction Stop).Hash
+            if ($backupHash -ne $sourceHash) {
+                throw "Windows Terminal settings backup did not verify: $settingsBackupPath"
+            }
+            Show-Info -Message "Microsoft Windows Terminal settings backed up to $settingsBackupPath" -Emoji "💾"
+        }
+    } catch {
+        Add-StepWarning -Item 'WindowsTerminal.Remove' -Message "Could not back up Microsoft Windows Terminal settings; it was left installed. $($_.Exception.Message)"
+        return
+    }
+
+    try {
+        foreach ($package in $installedPackages) {
+            Remove-AppxPackage -Package ([string]$package.PackageFullName) -ErrorAction Stop
+        }
+        foreach ($package in $provisionedPackages) {
+            Remove-AppxProvisionedPackage -Online -PackageName ([string]$package.PackageName) -ErrorAction Stop | Out-Null
+        }
+
+        $remainingInstalled = @(Get-AppxPackage -Name 'Microsoft.WindowsTerminal' -ErrorAction Stop)
+        $remainingProvisioned = @(Get-AppxProvisionedPackage -Online -ErrorAction Stop |
+            Where-Object { $_.DisplayName -eq 'Microsoft.WindowsTerminal' })
+        if ($remainingInstalled.Count -eq 0 -and $remainingProvisioned.Count -eq 0) {
+            Show-Success -Message "Microsoft Windows Terminal removed."
+        } else {
+            Add-StepWarning -Item 'WindowsTerminal.Remove' -Message "Microsoft Windows Terminal removal did not verify (user packages=$($remainingInstalled.Count), provisioned packages=$($remainingProvisioned.Count))."
+        }
+    } catch {
+        Add-StepWarning -Item 'WindowsTerminal.Remove' -Message "Failed to remove Microsoft Windows Terminal: $($_.Exception.Message)"
+    }
+}
+
 function Set-ProtectedInstallerAcl {
     param([Parameter(Mandatory)][string]$Path)
     $adminsSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
@@ -997,7 +1119,7 @@ if ($isPowerfulPc) {
 # GitHub Copilot CLI (standalone; replaces the retired `gh extension install github/gh-copilot`, deprecated 2025-10-25)
 Install-WingetPackage -Id "GitHub.Copilot"
 # Intelligent Terminal
-Install-WingetPackage -Id "Microsoft.IntelligentTerminal"
+Install-WingetPackage -Id "Microsoft.IntelligentTerminal" -AppxName "Microsoft.IntelligentTerminal"
 # Coreutils for Windows
 Install-WingetPackage -Id "Microsoft.Coreutils"
 # Bing Wallpaper
@@ -2480,7 +2602,7 @@ try {
         $fontFira16File, $fontFira17File, $fontFira18File
     ))
 
-    # 讓已在執行中的應用程式（例如 Windows Terminal）刷新字型快取。
+    # 讓已在執行中的應用程式（例如 Intelligent Terminal）刷新字型快取。
     $fontChangeResult = [IntPtr]::Zero
     [void][CiEnvironment.FontApi]::SendMessageTimeout([IntPtr]0xFFFF, 0x001D, [IntPtr]::Zero, [IntPtr]::Zero, 2, 1000, [ref]$fontChangeResult)
 
@@ -2501,10 +2623,10 @@ try {
 }
 
 # Config Terminal Nerd Font
-## 設定 VS Code、VS Code Insiders、Windows Terminal 使用 FiraCode Nerd Font Mono
+## 設定 VS Code、VS Code Insiders、Intelligent Terminal 使用 FiraCode Nerd Font Mono
 ## 讓 Starship 的 Nerd Font 圖示（如 OS icon）正確顯示，避免亂碼
 Show-Section -Message "Config Terminal Nerd Font" -Emoji "🔤" -Color "Green"
-# 只在字型「確實已安裝」時才寫入 face。指向不存在的字型會讓 Windows Terminal / VS Code
+# 只在字型「確實已安裝」時才寫入 face。指向不存在的字型會讓 Intelligent Terminal / VS Code
 # 靜默回退到 Cascadia Mono，Starship 的 Nerd Font 圖示就會變成空白或缺字方塊（tofu）。
 # 偏好 FiraCode（有連字）；退而求其次用 Hack Nerd Font —— 它由本腳本上方的
 # Install-ChocoPackage -Id "nerd-fonts-hack" 安裝，是另一條獨立的安裝路徑。
@@ -2515,7 +2637,7 @@ foreach ($candidateFace in @("FiraCode Nerd Font Mono", "Hack Nerd Font Mono")) 
 if ($nerdFontFace) {
     Show-Info -Message "Nerd Font face for terminals: $nerdFontFace" -Emoji "🔤"
 } else {
-    Add-StepWarning -Item 'Fonts.NerdFontFace' -Message "No Nerd Font (FiraCode / Hack) is installed; skipping the Windows Terminal and VS Code font-face settings so they are not pointed at a missing font."
+    Add-StepWarning -Item 'Fonts.NerdFontFace' -Message "No Nerd Font (FiraCode / Hack) is installed; skipping the Intelligent Terminal and VS Code font-face settings so they are not pointed at a missing font."
 }
 
 foreach ($appDataFolder in @("Code", "Code - Insiders")) {
@@ -2537,81 +2659,114 @@ foreach ($appDataFolder in @("Code", "Code - Insiders")) {
     Show-Info -Message "Set Nerd Font for $appDataFolder -> $vsSettingsPath" -Emoji "🔤"
 }
 
-# Windows Terminal (stable): default profile = PowerShell 7 + Nerd Font. {574e775e-...} is WT's
+# Intelligent Terminal: default profile = PowerShell 7 + Nerd Font. {574e775e-...} is the terminal's
 # deterministic dynamic-profile GUID for the detected PowerShell 7 (source Windows.Terminal.PowershellCore).
 $ps7ProfileGuid = "{574e775e-4f2a-5b96-ac1e-a2962a402336}"
-$wtStableDir    = "$env:LOCALAPPDATA\Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState"
-$wtSettingsPath = Join-Path $wtStableDir "settings.json"
-$wtExisted = Test-Path $wtSettingsPath
-if ($wtExisted) {
-    $wtJson = Get-Content $wtSettingsPath -Raw | ConvertFrom-Json
-    if (-not $wtJson) { $wtJson = [PSCustomObject]@{} }   # empty / 0-byte file -> start from an empty object
+$intelligentTerminalPackage = Get-AppxPackage -Name "Microsoft.IntelligentTerminal" -ErrorAction SilentlyContinue |
+    Select-Object -First 1
+if (-not $intelligentTerminalPackage) {
+    Add-StepWarning -Item 'IntelligentTerminal.Settings' -Message "Microsoft.IntelligentTerminal was not detected; skipping Intelligent Terminal settings."
 } else {
-    # Create a minimal settings.json; Windows Terminal merges it with its built-in defaults on first
-    # launch, so defaultProfile/font apply even before WT has ever been opened.
-    if (-not (Test-Path $wtStableDir)) { New-Item -ItemType Directory -Path $wtStableDir -Force | Out-Null }
-    $wtJson = [PSCustomObject]@{ '$help' = "https://aka.ms/terminal-documentation" }
-}
-if ($wtJson.PSObject.Properties['defaultProfile']) { $wtJson.defaultProfile = $ps7ProfileGuid }
-else { $wtJson | Add-Member -NotePropertyName 'defaultProfile' -NotePropertyValue $ps7ProfileGuid }
-if (-not $wtJson.PSObject.Properties['profiles']) {
-    $wtJson | Add-Member -NotePropertyName 'profiles' -NotePropertyValue ([PSCustomObject]@{})
-}
-if (-not $wtJson.profiles.PSObject.Properties['defaults']) {
-    $wtJson.profiles | Add-Member -NotePropertyName 'defaults' -NotePropertyValue ([PSCustomObject]@{})
-}
-# 沒有可用的 Nerd Font 時就不要寫 face，維持 WT 內建字型，避免指向不存在的字型造成缺字。
-if ($nerdFontFace) {
-    if ($wtJson.profiles.defaults.PSObject.Properties['font']) {
-        $wtJson.profiles.defaults.font | Add-Member -NotePropertyName 'face' -NotePropertyValue $nerdFontFace -Force
-    } else {
-        $wtJson.profiles.defaults | Add-Member -NotePropertyName 'font' -NotePropertyValue ([PSCustomObject]@{ face = $nerdFontFace })
-    }
-}
-# -Depth 100 avoids truncating deep newTabMenu structures; write to a temp file then atomically
-# replace (with backup) so an interrupted write can't corrupt an existing settings.json.
-$wtTmp = "$wtSettingsPath.cienv.tmp"
-[System.IO.File]::WriteAllText($wtTmp, ($wtJson | ConvertTo-Json -Depth 100), (New-Object System.Text.UTF8Encoding($false)))
-try {
-    if ($wtExisted) { [System.IO.File]::Replace($wtTmp, $wtSettingsPath, "$wtSettingsPath.cienv.bak", $false) }
-    else { Move-Item -LiteralPath $wtTmp -Destination $wtSettingsPath -Force }
-    $wtVerify = Get-Content $wtSettingsPath -Raw | ConvertFrom-Json
-    if ($wtVerify.defaultProfile -ne $ps7ProfileGuid) {
-        Add-StepWarning -Item 'WindowsTerminal.Settings' -Message "Windows Terminal settings written but defaultProfile did not verify."
-    } elseif ($nerdFontFace -and $wtVerify.profiles.defaults.font.face -ne $nerdFontFace) {
-        Add-StepWarning -Item 'WindowsTerminal.FontFace' -Message "Windows Terminal defaultProfile verified but profiles.defaults.font.face is '$($wtVerify.profiles.defaults.font.face)' instead of '$nerdFontFace'."
-    } else {
-        Show-Info -Message "Windows Terminal: default profile = PowerShell 7 + Nerd Font -> $wtSettingsPath" -Emoji "🔤"
-    }
-} catch {
-    Add-StepWarning -Item 'WindowsTerminal.Settings' -Message "Failed to update Windows Terminal settings.json: $($_.Exception.Message)"
-} finally {
-    if (Test-Path -LiteralPath $wtTmp) { Remove-Item -LiteralPath $wtTmp -Force -ErrorAction SilentlyContinue }
-}
-Show-Success -Message "Terminal Nerd Font configured."
+    $intelligentTerminalDir = "$env:LOCALAPPDATA\Packages\$($intelligentTerminalPackage.PackageFamilyName)\LocalState"
+    $intelligentTerminalSettingsPath = Join-Path $intelligentTerminalDir "settings.json"
+    $intelligentTerminalSettingsExisted = Test-Path $intelligentTerminalSettingsPath
+    try {
+        if ($intelligentTerminalSettingsExisted) {
+            $intelligentTerminalJson = Get-Content $intelligentTerminalSettingsPath -Raw | ConvertFrom-Json
+            if (-not $intelligentTerminalJson) { $intelligentTerminalJson = [PSCustomObject]@{} }
+        } else {
+            if (-not (Test-Path $intelligentTerminalDir)) {
+                New-Item -ItemType Directory -Path $intelligentTerminalDir -Force | Out-Null
+            }
+            $intelligentTerminalJson = [PSCustomObject]@{ '$help' = "https://aka.ms/intelligent-terminal-docs" }
+        }
+        if ($intelligentTerminalJson.PSObject.Properties['defaultProfile']) {
+            $intelligentTerminalJson.defaultProfile = $ps7ProfileGuid
+        } else {
+            $intelligentTerminalJson | Add-Member -NotePropertyName 'defaultProfile' -NotePropertyValue $ps7ProfileGuid
+        }
+        if (-not $intelligentTerminalJson.PSObject.Properties['profiles']) {
+            $intelligentTerminalJson | Add-Member -NotePropertyName 'profiles' -NotePropertyValue ([PSCustomObject]@{})
+        }
+        if (-not $intelligentTerminalJson.profiles.PSObject.Properties['defaults']) {
+            $intelligentTerminalJson.profiles | Add-Member -NotePropertyName 'defaults' -NotePropertyValue ([PSCustomObject]@{})
+        }
+        # 沒有可用的 Nerd Font 時就不要寫 face，維持終端內建字型，避免指向不存在的字型造成缺字。
+        if ($nerdFontFace) {
+            if ($intelligentTerminalJson.profiles.defaults.PSObject.Properties['font']) {
+                $intelligentTerminalJson.profiles.defaults.font |
+                    Add-Member -NotePropertyName 'face' -NotePropertyValue $nerdFontFace -Force
+            } else {
+                $intelligentTerminalJson.profiles.defaults |
+                    Add-Member -NotePropertyName 'font' -NotePropertyValue ([PSCustomObject]@{ face = $nerdFontFace })
+            }
+        }
 
-# Set Windows Terminal (stable) as the DEFAULT TERMINAL APPLICATION so new console windows (cmd,
-# PowerShell, etc.) open inside it. Reference: HKCU\Console\%%Startup DelegationConsole/DelegationTerminal
-# (microsoft/terminal spec #492). GATED: only when the stable package is actually installed, because the
-# GUIDs must point at a registered handler or console apps fall back to conhost.
-Show-Section -Message "Set Windows Terminal as default terminal application" -Emoji "🖥️" -Color "Green"
-if (Get-AppxPackage -Name "Microsoft.WindowsTerminal" -ErrorAction SilentlyContinue) {
-    $wtConsoleGuid  = "{2EACA947-7F5F-4CFA-BA87-8F7FBEEFBE69}"   # stable Windows Terminal DelegationConsole
-    $wtTerminalGuid = "{E12CFF52-A866-4C77-9A90-F570A7AA2C6B}"   # stable Windows Terminal DelegationTerminal
-    $startupKey = "HKCU:\Console\%%Startup"
-    if (-not (Test-Path -LiteralPath $startupKey)) { New-Item -Path $startupKey -Force | Out-Null }
-    Set-ItemProperty -LiteralPath $startupKey -Name "DelegationConsole"  -Value $wtConsoleGuid  -Type String
-    Set-ItemProperty -LiteralPath $startupKey -Name "DelegationTerminal" -Value $wtTerminalGuid -Type String
-    $rbC = (Get-ItemProperty -LiteralPath $startupKey -Name DelegationConsole  -ErrorAction SilentlyContinue).DelegationConsole
-    $rbT = (Get-ItemProperty -LiteralPath $startupKey -Name DelegationTerminal -ErrorAction SilentlyContinue).DelegationTerminal
-    if ($rbC -eq $wtConsoleGuid -and $rbT -eq $wtTerminalGuid) {
-        Show-Success -Message "Windows Terminal set as the default terminal application."
-    } else {
-        Add-StepWarning -Item 'WindowsTerminal.DefaultApplication' -Message "Default-terminal registry write did not verify (console=$rbC, terminal=$rbT)."
+        $intelligentTerminalTmp = "$intelligentTerminalSettingsPath.cienv.tmp"
+        [System.IO.File]::WriteAllText(
+            $intelligentTerminalTmp,
+            ($intelligentTerminalJson | ConvertTo-Json -Depth 100),
+            (New-Object System.Text.UTF8Encoding($false))
+        )
+        if ($intelligentTerminalSettingsExisted) {
+            [System.IO.File]::Replace(
+                $intelligentTerminalTmp,
+                $intelligentTerminalSettingsPath,
+                "$intelligentTerminalSettingsPath.cienv.bak",
+                $false
+            )
+        } else {
+            Move-Item -LiteralPath $intelligentTerminalTmp -Destination $intelligentTerminalSettingsPath -Force
+        }
+
+        $intelligentTerminalVerify = Get-Content $intelligentTerminalSettingsPath -Raw | ConvertFrom-Json
+        if ($intelligentTerminalVerify.defaultProfile -ne $ps7ProfileGuid) {
+            Add-StepWarning -Item 'IntelligentTerminal.Settings' -Message "Intelligent Terminal settings written but defaultProfile did not verify."
+        } elseif ($nerdFontFace -and $intelligentTerminalVerify.profiles.defaults.font.face -ne $nerdFontFace) {
+            Add-StepWarning -Item 'IntelligentTerminal.FontFace' -Message "Intelligent Terminal defaultProfile verified but profiles.defaults.font.face is '$($intelligentTerminalVerify.profiles.defaults.font.face)' instead of '$nerdFontFace'."
+        } else {
+            Show-Info -Message "Intelligent Terminal: default profile = PowerShell 7 + Nerd Font -> $intelligentTerminalSettingsPath" -Emoji "🔤"
+        }
+    } catch {
+        Add-StepWarning -Item 'IntelligentTerminal.Settings' -Message "Failed to update Intelligent Terminal settings.json: $($_.Exception.Message)"
+    } finally {
+        if ($intelligentTerminalTmp -and (Test-Path -LiteralPath $intelligentTerminalTmp)) {
+            Remove-Item -LiteralPath $intelligentTerminalTmp -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+Show-Info -Message "Terminal font/profile configuration completed." -Emoji "🔤"
+
+# Set Intelligent Terminal as the DEFAULT TERMINAL APPLICATION so new console windows (cmd,
+# PowerShell, etc.) open inside it. GATED: only after the package is installed and both registry
+# values read back as its packaged COM handlers.
+Show-Section -Message "Set Intelligent Terminal as default terminal application" -Emoji "🖥️" -Color "Green"
+$intelligentTerminalDefaultSet = $false
+if (Get-AppxPackage -Name "Microsoft.IntelligentTerminal" -ErrorAction SilentlyContinue) {
+    $intelligentTerminalConsoleGuid  = "{7ABAC0AD-3AEF-4556-ABE7-C1812594E071}"
+    $intelligentTerminalTerminalGuid = "{ECC17785-94ED-4359-B545-0472B7D0275F}"
+    try {
+        $startupKey = "HKCU:\Console\%%Startup"
+        if (-not (Test-Path -LiteralPath $startupKey)) { New-Item -Path $startupKey -Force | Out-Null }
+        Set-ItemProperty -LiteralPath $startupKey -Name "DelegationConsole"  -Value $intelligentTerminalConsoleGuid  -Type String
+        Set-ItemProperty -LiteralPath $startupKey -Name "DelegationTerminal" -Value $intelligentTerminalTerminalGuid -Type String
+        $rbC = (Get-ItemProperty -LiteralPath $startupKey -Name DelegationConsole  -ErrorAction SilentlyContinue).DelegationConsole
+        $rbT = (Get-ItemProperty -LiteralPath $startupKey -Name DelegationTerminal -ErrorAction SilentlyContinue).DelegationTerminal
+        if ($rbC -eq $intelligentTerminalConsoleGuid -and $rbT -eq $intelligentTerminalTerminalGuid) {
+            $intelligentTerminalDefaultSet = $true
+            Show-Success -Message "Intelligent Terminal set as the default terminal application."
+        } else {
+            Add-StepWarning -Item 'IntelligentTerminal.DefaultApplication' -Message "Default-terminal registry write did not verify (console=$rbC, terminal=$rbT)."
+        }
+    } catch {
+        Add-StepWarning -Item 'IntelligentTerminal.DefaultApplication' -Message "Failed to set Intelligent Terminal as the default terminal application: $($_.Exception.Message)"
     }
 } else {
-    Add-StepWarning -Item 'WindowsTerminal.DefaultApplication' -Message "Stable Windows Terminal (Microsoft.WindowsTerminal) not detected; skipping the default-terminal-application setting."
+    Add-StepWarning -Item 'IntelligentTerminal.DefaultApplication' -Message "Microsoft Intelligent Terminal was not detected; skipping the default-terminal-application setting."
 }
+
+Show-Section -Message "Remove Microsoft Windows Terminal" -Emoji "🗑️" -Color "Green"
+Remove-MicrosoftWindowsTerminal -DefaultTerminalVerified $intelligentTerminalDefaultSet
 
 # herdr (https://herdr.dev) has no WinGet package. The official Windows installer is per-user and
 # verifies its download, but it sets StrictMode / ErrorActionPreference and can `exit 1`. Run it in
