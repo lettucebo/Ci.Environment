@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `03.Setup01.ps1` — replace the inert Azure PowerShell check with an unattended, verified `Az` installation from the managed `azure-powershell` repository, and remove the redundant PowerShell 7 NuGet provider bootstrap.
 - `06.REMOTE.ps1` — install Moshi Hook on `MONEY-PC` and `MONEY-LP3`, enable Usage and installed-agent hooks, pair during `Install-All` kickoff, and start the user daemon at logon (experimental Windows POC). (#79)
 - `setup-remote-host.ps1` — allow Synology OpenVPN clients to reach key-only herdr SSH and configure PowerShell 7 for Moshi's Windows Herdr detection; document phone access in both READMEs. (#70)
 - `06.REMOTE.ps1` — register managed SSH hosts as Herdr saved machines during interactive Step 6 setup, while failing closed when the existing machine inventory cannot be verified. (#69)
