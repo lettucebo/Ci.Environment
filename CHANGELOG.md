@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `README.md` / `README.zh-TW.md` — document the Windows Herdr probe output, Moshi Hook POC behavior, pairing flow, privacy notice, and removal commands. (#71)
 
 ### Fixed
+- `03.Setup01.ps1` — install Azure Functions Core Tools, Terraform, and NSSM in WinGet machine scope on elevated ARM64 hosts; select Claude's synchronous native MSIX installer; and suppress same-package retries while asynchronous installs, initiated reboots, in-progress installs, or stale uninstall registrations remain unresolved. (#87)
 - `03.Setup01.ps1` — make Quick Access cleanup a safe, verified no-op when default folders are not pinned, match current Known Folder paths instead of display names, create the missing Explorer policy key for `HideSCAMeetNow`, and suppress raw Microsoft Update registration output. (#83)
 - `03.Setup01.ps1` — fix WinGet package installs falsely failing when a previous `winget list` no-package exit code poisoned the readiness check or the local `$lastExitCode` variable shadowed PowerShell's automatic `$LASTEXITCODE`; capture native output/exit codes safely and isolate inherited native-command error preferences. (#82)
 - `06.REMOTE.ps1` — check Herdr readiness after starting Moshi with a bounded, read-only doctor JSON probe; report incompatible running servers or unavailable/malformed diagnostics as manual-action warnings without restarting Herdr or gating unrelated features. (#79)

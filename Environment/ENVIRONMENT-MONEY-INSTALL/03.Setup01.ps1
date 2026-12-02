@@ -587,45 +587,204 @@ function Wait-MsiIdle {
     return $false
 }
 
+function Invoke-ProcessWithTimeout {
+    param(
+        [Parameter(Mandatory)][string]$FilePath,
+        [Parameter(Mandatory)][string[]]$ArgumentList,
+        [Parameter(Mandatory)][int]$TimeoutMilliseconds
+    )
+    $startInfo = [Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = $FilePath
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    foreach ($argument in $ArgumentList) {
+        [void]$startInfo.ArgumentList.Add([string]$argument)
+    }
+
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $startInfo
+    try {
+        $stopwatch = [Diagnostics.Stopwatch]::StartNew()
+        if (-not $process.Start()) {
+            throw "Could not start process: $FilePath"
+        }
+        $standardOutput = $process.StandardOutput.ReadToEndAsync()
+        $standardError = $process.StandardError.ReadToEndAsync()
+        $remainingMilliseconds = [int][Math]::Max(
+            1,
+            $TimeoutMilliseconds - $stopwatch.ElapsedMilliseconds
+        )
+        if (-not $process.WaitForExit($remainingMilliseconds)) {
+            if (-not $process.HasExited) {
+                $process.Kill($true)
+            }
+            throw "Process timed out after $TimeoutMilliseconds milliseconds: $FilePath"
+        }
+        $remainingMilliseconds = $TimeoutMilliseconds - $stopwatch.ElapsedMilliseconds
+        if ($remainingMilliseconds -le 0 -or
+            -not [Threading.Tasks.Task]::WaitAll(
+                [Threading.Tasks.Task[]]@($standardOutput, $standardError),
+                [int]$remainingMilliseconds
+            )) {
+            throw "Process output capture timed out after $TimeoutMilliseconds milliseconds: $FilePath"
+        }
+        return [pscustomobject]@{
+            Output = @(
+                $standardOutput.GetAwaiter().GetResult()
+                $standardError.GetAwaiter().GetResult()
+            )
+            ExitCode = $process.ExitCode
+        }
+    } finally {
+        $process.Dispose()
+    }
+}
+
+function Invoke-WingetListWithTimeout {
+    param(
+        [Parameter(Mandatory)][string]$WingetPath,
+        [Parameter(Mandatory)][string]$Id,
+        [Parameter(Mandatory)][int]$TimeoutMilliseconds
+    )
+    return Invoke-ProcessWithTimeout -FilePath $WingetPath -ArgumentList @(
+        'list', '--id', $Id, '--exact',
+        '--accept-source-agreements', '--disable-interactivity'
+    ) -TimeoutMilliseconds $TimeoutMilliseconds
+}
+
+function Invoke-WingetVerificationWithTimeout {
+    param(
+        [Parameter(Mandatory)][scriptblock]$Verify,
+        [Parameter(Mandatory)][int]$TimeoutMilliseconds
+    )
+    $initialization = @()
+    $installedApplication = Get-Command Test-InstalledApplication -CommandType Function `
+        -ErrorAction SilentlyContinue
+    if ($installedApplication) {
+        $initialization += "function Test-InstalledApplication {`n$($installedApplication.Definition)`n}"
+    }
+    $nativePreference = if ($PSNativeCommandUseErrorActionPreference) { '$true' } else { '$false' }
+    $initialization += @"
+Set-Variable -Name PSNativeCommandUseErrorActionPreference -Scope Global -Value $nativePreference
+"@
+    $encodedVerify = [Convert]::ToBase64String(
+        [Text.Encoding]::UTF8.GetBytes($Verify.ToString())
+    )
+    $command = @"
+$($initialization -join "`n")
+try {
+    `$verify = [scriptblock]::Create(
+        [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$encodedVerify'))
+    )
+    if ([bool](& `$verify)) { exit 0 } else { exit 1 }
+} catch {
+    exit 2
+}
+"@
+    $encodedCommand = [Convert]::ToBase64String(
+        [Text.Encoding]::Unicode.GetBytes($command)
+    )
+    try {
+        $verification = Invoke-ProcessWithTimeout `
+            -FilePath (Join-Path $PSHOME 'pwsh.exe') `
+            -ArgumentList @(
+                '-NoLogo', '-NoProfile', '-NonInteractive',
+                '-EncodedCommand', $encodedCommand
+            ) `
+            -TimeoutMilliseconds $TimeoutMilliseconds
+        return $verification.ExitCode -eq 0
+    } catch {
+        return $false
+    }
+}
+
 function Test-WingetPackagePresent {
     param(
         [Parameter(Mandatory)][string]$WingetPath,
         [Parameter(Mandatory)][string]$Id,
         [string]$AppxName,
-        [scriptblock]$Verify
+        [scriptblock]$Verify,
+        [int]$TimeoutMilliseconds = 10000
     )
     if ($Verify) {
-        try { return [bool](& $Verify) } catch { return $false }
+        return Invoke-WingetVerificationWithTimeout -Verify $Verify `
+            -TimeoutMilliseconds $TimeoutMilliseconds
     }
     if ($AppxName) {
         return $null -ne (Get-AppxPackage -Name $AppxName -ErrorAction SilentlyContinue | Select-Object -First 1)
     }
 
+    $stopwatch = [Diagnostics.Stopwatch]::StartNew()
     for ($attempt = 1; $attempt -le 2; $attempt++) {
+        $remainingMilliseconds = $TimeoutMilliseconds - $stopwatch.ElapsedMilliseconds
+        if ($remainingMilliseconds -le 0) { break }
         try {
             if ([string]::IsNullOrWhiteSpace($WingetPath) -or -not (Test-Path -LiteralPath $WingetPath)) {
                 $WingetPath = Get-WingetExecutable
             }
-            $list = Invoke-NativeCommandWithExitCode -Command {
-                & $WingetPath list --id $Id --exact --accept-source-agreements --disable-interactivity 2>&1
-            }
+            $list = Invoke-WingetListWithTimeout -WingetPath $WingetPath -Id $Id `
+                -TimeoutMilliseconds ([int][Math]::Max(1, $remainingMilliseconds))
+            $stopwatch.Stop()
             return $list.ExitCode -eq 0 -and (($list.Output -join "`n") -match [regex]::Escape($Id))
         } catch {
             $WingetPath = $null
-            if ($attempt -lt 2) { Start-Sleep -Seconds 2 }
+            if ($attempt -lt 2) {
+                $remainingMilliseconds = $TimeoutMilliseconds - $stopwatch.ElapsedMilliseconds
+                if ($remainingMilliseconds -le 0) { break }
+                Start-Sleep -Milliseconds ([int][Math]::Min(2000, $remainingMilliseconds))
+            }
         }
     }
+    $stopwatch.Stop()
+    return $false
+}
+
+function Wait-WingetPackagePresent {
+    param(
+        [Parameter(Mandatory)][string]$WingetPath,
+        [Parameter(Mandatory)][string]$Id,
+        [string]$AppxName,
+        [scriptblock]$Verify,
+        [int]$TimeoutSeconds = 30,
+        [int]$PollIntervalMilliseconds = 5000
+    )
+    $timeoutMilliseconds = [long]$TimeoutSeconds * 1000
+    $stopwatch = [Diagnostics.Stopwatch]::StartNew()
+    while ($stopwatch.ElapsedMilliseconds -lt $timeoutMilliseconds) {
+        $remainingMilliseconds = $timeoutMilliseconds - $stopwatch.ElapsedMilliseconds
+        $queryTimeoutMilliseconds = [int][Math]::Min(
+            5000,
+            [Math]::Max(1, [Math]::Ceiling($remainingMilliseconds))
+        )
+        if (Test-WingetPackagePresent -WingetPath $WingetPath -Id $Id -AppxName $AppxName `
+            -Verify $Verify -TimeoutMilliseconds $queryTimeoutMilliseconds) {
+            $stopwatch.Stop()
+            return $true
+        }
+        $remainingMilliseconds = $timeoutMilliseconds - $stopwatch.ElapsedMilliseconds
+        if ($remainingMilliseconds -le 0) { break }
+        $delayMilliseconds = [int][Math]::Min(
+            $PollIntervalMilliseconds,
+            [Math]::Max(1, [Math]::Ceiling($remainingMilliseconds))
+        )
+        Start-Sleep -Milliseconds $delayMilliseconds
+    }
+    $stopwatch.Stop()
     return $false
 }
 
 # Install a package via the physical App Installer executable, suppress native progress noise,
-# retry once, and count success only after an independent presence check.
+# retry genuine failures once, and count success only after an independent presence check.
 function Install-WingetPackage {
     param(
         [Parameter(Mandatory)][string]$Id,
         [string]$Source = "winget",
         [string]$Version,
         [string]$Custom,
+        [string]$Scope,
+        [string]$InstallerType,
         [string]$AppxName,
         [scriptblock]$Verify
     )
@@ -652,30 +811,112 @@ function Install-WingetPackage {
     )
     if ($Version) { $wingetArgs += @("--version", $Version) }
     if ($Custom)  { $wingetArgs += @("--custom", $Custom) }
+    if ($Scope) { $wingetArgs += @("--scope", $Scope) }
+    if ($InstallerType) { $wingetArgs += @("--installer-type", $InstallerType) }
 
-    $successEquivalentCodes = @(0, -1978335189, -1978335153, -1978335135, 1641, 3010)
+    # A WinGet completion/reboot HRESULT is not proof that an asynchronous installer is already
+    # visible, while registration-only HRESULTs prove that another install attempt would overlap or
+    # repeat an existing/unusable uninstall registration rather than make progress.
+    $installerCompletedCodes = @(0, 1641, 3010, -1978334967, -1978334965)
+    $existingRegistrationCodes = @(
+        -1978335189, -1978335153, -1978335135, -1978335090, -1978334963
+    )
+    $deferredInstallCodes = @(-1978334966, -1978334974)
     $wingetExitCode = $null
     $lastLogPath = $null
     $lastErrorMessage = $null
+    $retrySuppressedReason = $null
+    $retryErrorMessage = $null
+    $warningStatus = 'failed'
     for ($attempt = 1; $attempt -le 2; $attempt++) {
-        $wingetExitCode = $null
-        $lastLogPath = $null
-        $lastErrorMessage = $null
         if (-not (Wait-MsiIdle)) {
-            $lastErrorMessage = 'Windows Installer remained busy for five minutes.'
+            if ($attempt -eq 1) {
+                $lastErrorMessage = 'Windows Installer remained busy for five minutes.'
+            } else {
+                $retryErrorMessage = "retry attempt $attempt did not start (Windows Installer remained busy for five minutes)"
+            }
             break
         }
 
         try {
             $wingetPath = Wait-WingetReady
-            $lastLogPath = Get-InstallerLogPath -Name "winget-$Id-attempt-$attempt"
-            $install = Invoke-NativeCommandWithExitCode -Command {
-                & $wingetPath @wingetArgs *> $lastLogPath
-            }
-            $wingetExitCode = $install.ExitCode
         } catch {
-            $wingetExitCode = $null
-            $lastErrorMessage = $_.Exception.Message
+            if ($attempt -eq 1) {
+                $lastErrorMessage = "Could not prepare WinGet for attempt ${attempt}: $($_.Exception.Message)"
+            } else {
+                $retryErrorMessage = "retry attempt $attempt did not start: $($_.Exception.Message)"
+            }
+            break
+        }
+
+        $attemptLogPath = $null
+        try {
+            $attemptLogPath = Get-InstallerLogPath -Name "winget-$Id-attempt-$attempt"
+        } catch {
+            if ($attempt -eq 1) {
+                $lastErrorMessage = "Could not prepare the attempt 1 WinGet log: $($_.Exception.Message)"
+            } else {
+                $retryErrorMessage = "retry attempt $attempt did not start: could not prepare its WinGet log ($($_.Exception.Message))"
+            }
+            if ($attempt -lt 2) {
+                Show-Warning -Message "$Id could not start because its WinGet log could not be prepared; retrying once after a short delay."
+                Start-Sleep -Seconds 10
+                continue
+            }
+            break
+        }
+
+        if ($attempt -gt 1 -and (Test-WingetPackagePresent -WingetPath $wingetPath -Id $Id `
+            -AppxName $AppxName -Verify $Verify)) {
+            Show-Success -Message "$Id is installed and verified."
+            return
+        }
+
+        try {
+            $install = Invoke-NativeCommandWithExitCode -Command {
+                & $wingetPath @wingetArgs *> $attemptLogPath
+            }
+        } catch {
+            if (Test-WingetPackagePresent -WingetPath $wingetPath -Id $Id -AppxName $AppxName -Verify $Verify) {
+                Show-Success -Message "$Id is installed and verified."
+                return
+            }
+            if ($attempt -eq 1) {
+                $lastErrorMessage = $_.Exception.Message
+            } else {
+                $retryErrorMessage = "retry attempt $attempt did not return an exit code ($($_.Exception.Message))"
+            }
+            if ($attempt -lt 2) {
+                Show-Warning -Message "$Id could not complete WinGet attempt $attempt ($($_.Exception.Message)); retrying once after a short delay. Log: $attemptLogPath"
+                Start-Sleep -Seconds 10
+                continue
+            }
+            break
+        }
+
+        $wingetExitCode = $install.ExitCode
+        $lastLogPath = $attemptLogPath
+        $lastErrorMessage = $null
+
+        if ($existingRegistrationCodes -contains $wingetExitCode) {
+            $retrySuppressedReason = "WinGet returned existing-registration or installer-technology code $wingetExitCode, but presence must be reconciled manually; skipped retry so a stale uninstall entry or EXE/MSIX type mismatch is not treated as a successful install"
+            $warningStatus = 'manual_action_required'
+            break
+        }
+
+        if ($deferredInstallCodes -contains $wingetExitCode) {
+            $retrySuppressedReason = "WinGet returned deferred-install code $wingetExitCode; skipped retry because a reboot is required first or another installation is still in progress"
+            $warningStatus = 'manual_action_required'
+            break
+        }
+
+        if ($installerCompletedCodes -contains $wingetExitCode) {
+            if (Wait-WingetPackagePresent -WingetPath $wingetPath -Id $Id -AppxName $AppxName -Verify $Verify) {
+                Show-Success -Message "$Id is installed and verified."
+                return
+            }
+            $retrySuppressedReason = "WinGet returned completion code $wingetExitCode, but $Id was still not present after 30 seconds; skipped retry to avoid overlapping an asynchronous installer or initiated reboot"
+            break
         }
 
         if (Test-WingetPackagePresent -WingetPath $wingetPath -Id $Id -AppxName $AppxName -Verify $Verify) {
@@ -690,14 +931,17 @@ function Install-WingetPackage {
         }
     }
 
-    $classification = if ($null -ne $wingetExitCode -and $successEquivalentCodes -contains $wingetExitCode) {
-        "WinGet returned success-equivalent code $wingetExitCode, but presence verification failed"
+    $classification = if ($retrySuppressedReason) {
+        $retrySuppressedReason
     } elseif ($null -ne $wingetExitCode) {
         "WinGet exited $wingetExitCode and presence verification failed"
     } else {
         "WinGet failed ($lastErrorMessage) and presence verification failed"
     }
-    Add-StepWarning -Item $Id -Message "${classification}. Log: $lastLogPath"
+    if (-not [string]::IsNullOrWhiteSpace($retryErrorMessage)) {
+        $classification += "; $retryErrorMessage"
+    }
+    Add-StepWarning -Item $Id -Status $warningStatus -Message "${classification}. Log: $lastLogPath"
     $global:WingetFailures += $Id
 }
 
@@ -1069,8 +1313,8 @@ Install-WingetPackage -Id "CoreyButler.NVMforWindows"
 Install-WingetPackage -Id "Microsoft.Azure.StorageExplorer"
 Install-WingetPackage -Id "Microsoft.AzureCLI"
 if ($isPowerfulPc) { Install-WingetPackage -Id "Microsoft.SQLServerManagementStudio.22" }  # heavy tool
-Install-WingetPackage -Id "Microsoft.Azure.FunctionsCoreTools"
-Install-WingetPackage -Id "Hashicorp.Terraform"
+Install-WingetPackage -Id "Microsoft.Azure.FunctionsCoreTools" -Scope "machine"
+Install-WingetPackage -Id "Hashicorp.Terraform" -Scope "machine"
 Install-WingetPackage -Id "Python.Python.3.14"
 Install-WingetPackage -Id "GnuPG.Gpg4win"
 Install-WingetPackage -Id "Google.Chrome" -Verify {
@@ -1086,8 +1330,24 @@ Install-WingetPackage -Id "AutoHotkey.AutoHotkey"
 Install-WingetPackage -Id "gerardog.gsudo"
 if ($isPowerfulPc) { Install-WingetPackage -Id "Microsoft.PowerBI" }  # heavy
 Install-WingetPackage -Id "Starship.Starship"
-Install-WingetPackage -Id "Anthropic.Claude"
-Install-WingetPackage -Id "NSSM.NSSM"
+Install-WingetPackage -Id "Anthropic.Claude" -InstallerType "msix" -Verify {
+    $claudePackage = Get-AppxPackage -Name "Claude" -ErrorAction SilentlyContinue |
+        Where-Object { $_.PackageFamilyName -eq 'Claude_pzs8sxrjxfjjc' } |
+        Select-Object -First 1
+    if ($claudePackage) { return $true }
+
+    $claudeRoot = Join-Path $env:LOCALAPPDATA 'AnthropicClaude'
+    $claudeStub = Join-Path $claudeRoot 'claude.exe'
+    if (-not (Test-Path -LiteralPath $claudeStub -PathType Leaf)) { return $false }
+    $claudeAppExecutable = Get-ChildItem -LiteralPath $claudeRoot -Directory -Filter 'app-*' `
+        -ErrorAction SilentlyContinue |
+        Where-Object {
+            Test-Path -LiteralPath (Join-Path $_.FullName 'claude.exe') -PathType Leaf
+        } |
+        Select-Object -First 1
+    return $null -ne $claudeAppExecutable
+}
+Install-WingetPackage -Id "NSSM.NSSM" -Scope "machine"
 Install-WingetPackage -Id "AgileBits.1Password"
 Install-WingetPackage -Id "Microsoft.Teams"
 Install-WingetPackage -Id "Microsoft.OpenJDK.21"
