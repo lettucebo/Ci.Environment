@@ -52,14 +52,8 @@ if($PSversionTable.PsVersion.Major -lt 7){
     exit 1
 } else { Show-Success -Message "PowerShell version is $($PSversionTable.PsVersion.Major)." }
 
-# Install NuGet Provider and verify azure-powershell repository is trusted
-Show-Section -Message "Install NuGet Provider" -Emoji "📦" -Color "Green"
-try {
-    Install-PackageProvider -Name NuGet -Force -ErrorAction Stop
-    Show-Success -Message "NuGet Provider installed."
-} catch {
-    Show-Warning -Message "NuGet Provider installation skipped (PowerShell 7 uses a different package management system)."
-}
+# Verify azure-powershell repository is trusted
+Show-Section -Message "Verify azure-powershell Repository" -Emoji "🗂️" -Color "Green"
 try {
     $repositoriesPath = Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\PowerShell\PowerShellGet\PSRepositories.xml'
     if (-not (Test-Path -LiteralPath $repositoriesPath -PathType Leaf)) {
