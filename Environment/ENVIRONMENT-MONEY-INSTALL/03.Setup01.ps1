@@ -1299,37 +1299,31 @@ try {
 $global:WingetFailures = @()
 $script:WingetIndex = 0
 
-# --- Developer tools, runtimes & apps (winget source) ---
+# Package catalog is grouped by host tier first, then by purpose. Within each group, add
+# packages in display-name order so additions are easy to locate.
+
+# === All hosts ===
+
+# --- Runtimes & SDKs ---
 Install-WingetPackage -Id "Microsoft.DotNet.Framework.DeveloperPack_4" -Version "4.8"
-Install-WingetPackage -Id "Microsoft.VisualStudioCode"
-if ($isPowerfulPc) { Install-WingetPackage -Id "Microsoft.VisualStudioCode.Insiders" }  # heavy: thin hosts use VS Code stable only
-Install-WingetPackage -Id "7zip.7zip"
-Install-WingetPackage -Id "TortoiseGit.TortoiseGit"
-Install-WingetPackage -Id "GitHub.cli"
-Install-WingetPackage -Id "Daum.PotPlayer"
-# ShareX - screenshot + screen recording (free & open source; replaces the paid, version-pinned Snagit)
-Install-WingetPackage -Id "ShareX.ShareX"
+Install-WingetPackage -Id "Microsoft.DotNet.SDK.8" -Verify {
+    $dotnetPath = Join-Path $env:ProgramFiles 'dotnet\dotnet.exe'
+    (Test-Path $dotnetPath) -and (@(& $dotnetPath --list-sdks 2>$null) -match '^8\.')
+}
+Install-WingetPackage -Id "Microsoft.DotNet.SDK.10"
+# Go is required by herdr-auto-title and is small enough for thin-and-light hosts.
+Install-WingetPackage -Id "GoLang.Go"
 Install-WingetPackage -Id "CoreyButler.NVMforWindows"
-Install-WingetPackage -Id "Microsoft.Azure.StorageExplorer"
-Install-WingetPackage -Id "Microsoft.AzureCLI"
-if ($isPowerfulPc) { Install-WingetPackage -Id "Microsoft.SQLServerManagementStudio.22" }  # heavy tool
-Install-WingetPackage -Id "Microsoft.Azure.FunctionsCoreTools" -Scope "machine"
-Install-WingetPackage -Id "Hashicorp.Terraform" -Scope "machine"
+Install-WingetPackage -Id "Microsoft.OpenJDK.21"
 Install-WingetPackage -Id "Python.Python.3.14"
-Install-WingetPackage -Id "GnuPG.Gpg4win"
-Install-WingetPackage -Id "Google.Chrome" -Verify {
-    (Test-Path (Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe')) -or
-    (Test-InstalledApplication -DisplayNamePattern 'Google Chrome*')
-}
-Install-WingetPackage -Id "Microsoft.PowerToys" -Verify {
-    (Test-Path (Join-Path $env:ProgramFiles 'PowerToys\PowerToys.exe')) -or
-    (Test-InstalledApplication -DisplayNamePattern 'PowerToys*')
-}
-Install-WingetPackage -Id "ShiningLight.OpenSSL.Light"
-Install-WingetPackage -Id "AutoHotkey.AutoHotkey"
-Install-WingetPackage -Id "gerardog.gsudo"
-if ($isPowerfulPc) { Install-WingetPackage -Id "Microsoft.PowerBI" }  # heavy
+
+# --- Editors, terminals & shell ---
+Install-WingetPackage -Id "Microsoft.Coreutils"
+Install-WingetPackage -Id "Microsoft.IntelligentTerminal" -AppxName "Microsoft.IntelligentTerminal"
 Install-WingetPackage -Id "Starship.Starship"
+Install-WingetPackage -Id "Microsoft.VisualStudioCode"
+
+# --- Git, AI & developer CLI ---
 Install-WingetPackage -Id "Anthropic.Claude" -InstallerType "msix" -Verify {
     $claudePackage = Get-AppxPackage -Name "Claude" -ErrorAction SilentlyContinue |
         Where-Object { $_.PackageFamilyName -eq 'Claude_pzs8sxrjxfjjc' } |
@@ -1347,80 +1341,101 @@ Install-WingetPackage -Id "Anthropic.Claude" -InstallerType "msix" -Verify {
         Select-Object -First 1
     return $null -ne $claudeAppExecutable
 }
-Install-WingetPackage -Id "NSSM.NSSM" -Scope "machine"
+Install-WingetPackage -Id "GitHub.cli"
+# Standalone Copilot CLI; replaces the retired `gh extension install github/gh-copilot`.
+Install-WingetPackage -Id "GitHub.Copilot"
+Install-WingetPackage -Id "TortoiseGit.TortoiseGit"
+
+# --- Cloud & DevOps ---
+Install-WingetPackage -Id "Microsoft.AzureCLI"
+Install-WingetPackage -Id "Microsoft.Azure.FunctionsCoreTools" -Scope "machine"
+Install-WingetPackage -Id "Microsoft.Azure.StorageExplorer"
+Install-WingetPackage -Id "Hashicorp.Terraform" -Scope "machine"
+
+# --- Security, crypto & remote access ---
 Install-WingetPackage -Id "AgileBits.1Password"
-Install-WingetPackage -Id "Microsoft.Teams"
-Install-WingetPackage -Id "Microsoft.OpenJDK.21"
-# Go toolchain. herdr-auto-title is built from source at plugin-install time and herdr does not
-# install missing toolchains. Measured install is ~225 MB, smaller than the .NET SDKs above, so
-# it is not gated to powerful hosts.
-Install-WingetPackage -Id "GoLang.Go"
-# Remote Desktop Manager (replaces the retired RDCMan)
+Install-WingetPackage -Id "GnuPG.Gpg4win"
+Install-WingetPackage -Id "ShiningLight.OpenSSL.Light"
+# Remote Desktop Manager replaces the retired RDCMan.
 Install-WingetPackage -Id "Devolutions.RemoteDesktopManager"
 
+# --- System utilities ---
+Install-WingetPackage -Id "7zip.7zip"
+Install-WingetPackage -Id "AutoHotkey.AutoHotkey"
+Install-WingetPackage -Id "gerardog.gsudo"
+Install-WingetPackage -Id "NSSM.NSSM" -Scope "machine"
+# Sysinternals Suite (Microsoft Store)
+Install-WingetPackage -Id "9P7KNL5RWT25" -Source "msstore" -AppxName "Microsoft.SysinternalsSuite"
 
-# --- .NET SDKs (winget source) ---
-# Thin-and-light hosts get the supported set (8 LTS + 10 LTS); powerful hosts also get the
-# older/EOL SDKs (3.1/5/6/7/9).
-Install-WingetPackage -Id "Microsoft.DotNet.SDK.8" -Verify {
-    $dotnetPath = Join-Path $env:ProgramFiles 'dotnet\dotnet.exe'
-    (Test-Path $dotnetPath) -and (@(& $dotnetPath --list-sdks 2>$null) -match '^8\.')
+# --- Browsers, communication & productivity ---
+# Bing Wallpaper
+Install-WingetPackage -Id "Microsoft.BingWallpaper"
+Install-WingetPackage -Id "Google.Chrome" -Verify {
+    (Test-Path (Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe')) -or
+    (Test-InstalledApplication -DisplayNamePattern 'Google Chrome*')
 }
-Install-WingetPackage -Id "Microsoft.DotNet.SDK.10"
+Install-WingetPackage -Id "Microsoft.PowerToys" -Verify {
+    (Test-Path (Join-Path $env:ProgramFiles 'PowerToys\PowerToys.exe')) -or
+    (Test-InstalledApplication -DisplayNamePattern 'PowerToys*')
+}
+Install-WingetPackage -Id "Microsoft.Teams"
+# Microsoft Whiteboard (Microsoft Store)
+Install-WingetPackage -Id "9MSPC6MP8FM4" -Source "msstore" -AppxName "Microsoft.Whiteboard"
+# Region to Share (Microsoft Store)
+Install-WingetPackage -Id "9N4066W2R5Q4" -Source "msstore" -AppxName "15863TomEnglert.RegionToShare"
+# ShareX replaces the paid, version-pinned Snagit installation.
+Install-WingetPackage -Id "ShareX.ShareX"
+
+# --- Media & entertainment ---
+# Netflix (Microsoft Store)
+Install-WingetPackage -Id "9WZDNCRFJ3TJ" -Source "msstore" -AppxName "4DF9E0F8.Netflix"
+Install-WingetPackage -Id "Daum.PotPlayer"
+# Spotify (Microsoft Store)
+Install-WingetPackage -Id "9NCBCSZSJRSB" -Source "msstore" -AppxName "SpotifyAB.SpotifyMusic"
+
+# --- Media codecs ---
+# HEIF Image Extension (Microsoft Store)
+Install-WingetPackage -Id "9PMMSR1CGPWG" -Source "msstore" -AppxName "Microsoft.HEIFImageExtension"
+# VP9 Video Extensions (Microsoft Store)
+Install-WingetPackage -Id "9N4D0MSMP0PT" -Source "msstore" -AppxName "Microsoft.VP9VideoExtensions"
+# Web Media Extensions (Microsoft Store)
+Install-WingetPackage -Id "9N5TDP8VCMHS" -Source "msstore" -AppxName "Microsoft.WebMediaExtensions"
+# Webp Image Extension (Microsoft Store)
+Install-WingetPackage -Id "9PG2DK419DRG" -Source "msstore" -AppxName "Microsoft.WebpImageExtension"
+
+# === Powerful hosts only ===
 if ($isPowerfulPc) {
+    # --- Heavy IDE, data & developer tools ---
+    # NuGet Package Explorer (Microsoft Store)
+    Install-WingetPackage -Id "9WZDNCRDMDM3" -Source "msstore" -AppxName "50582LuanNguyen.NuGetPackageExplorer"
+    Install-WingetPackage -Id "Microsoft.PowerBI"
+    Install-WingetPackage -Id "Microsoft.SQLServerManagementStudio.22"
+    Install-WingetPackage -Id "Microsoft.VisualStudioCode.Insiders"
+
+    # --- Legacy / additional .NET SDKs ---
     Install-WingetPackage -Id "Microsoft.DotNet.SDK.3_1"
     Install-WingetPackage -Id "Microsoft.DotNet.SDK.5"
     Install-WingetPackage -Id "Microsoft.DotNet.SDK.6"
     Install-WingetPackage -Id "Microsoft.DotNet.SDK.7"
     Install-WingetPackage -Id "Microsoft.DotNet.SDK.9"
-}
 
-# --- GitHub Copilot CLI & terminal helpers (winget source) ---
-# GitHub Copilot CLI (standalone; replaces the retired `gh extension install github/gh-copilot`, deprecated 2025-10-25)
-Install-WingetPackage -Id "GitHub.Copilot"
-# Intelligent Terminal
-Install-WingetPackage -Id "Microsoft.IntelligentTerminal" -AppxName "Microsoft.IntelligentTerminal"
-# Coreutils for Windows
-Install-WingetPackage -Id "Microsoft.Coreutils"
-# Bing Wallpaper
-Install-WingetPackage -Id "Microsoft.BingWallpaper"
-
-# --- Microsoft Store apps (msstore source) ---
-# LINE Desktop (the Store manifest supplies a Microsoft-hosted installer and SHA-256; this replaces
-# Chocolatey's stale upstream checksum).
-if ($isPowerfulPc) {
+    # --- Communication ---
+    # LINE Desktop (Microsoft Store manifest replaces Chocolatey's stale upstream checksum).
     Install-WingetPackage -Id "XPFCC4CD725961" -Source "msstore" -Verify {
         (Test-InstalledApplication -DisplayNamePattern 'LINE') -or
         (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'LINE\bin\LineLauncher.exe'))
     }
 }
-# Microsoft.Whiteboard
-Install-WingetPackage -Id "9MSPC6MP8FM4" -Source "msstore" -AppxName "Microsoft.Whiteboard"
-# NuGetPackageExplorer
-if ($isPowerfulPc) {
-    Install-WingetPackage -Id "9WZDNCRDMDM3" -Source "msstore" -AppxName "50582LuanNguyen.NuGetPackageExplorer"
-}
-# Spotify
-Install-WingetPackage -Id "9NCBCSZSJRSB" -Source "msstore" -AppxName "SpotifyAB.SpotifyMusic"
-# Netflix
-Install-WingetPackage -Id "9WZDNCRFJ3TJ" -Source "msstore" -AppxName "4DF9E0F8.Netflix"
-# Sysinternals Suite
-Install-WingetPackage -Id "9P7KNL5RWT25" -Source "msstore" -AppxName "Microsoft.SysinternalsSuite"
-# Media Extensions
-Install-WingetPackage -Id "9PMMSR1CGPWG" -Source "msstore" -AppxName "Microsoft.HEIFImageExtension"
-Install-WingetPackage -Id "9N4D0MSMP0PT" -Source "msstore" -AppxName "Microsoft.VP9VideoExtensions"
-Install-WingetPackage -Id "9N5TDP8VCMHS" -Source "msstore" -AppxName "Microsoft.WebMediaExtensions"
-Install-WingetPackage -Id "9PG2DK419DRG" -Source "msstore" -AppxName "Microsoft.WebpImageExtension"
-# Region to Share
-Install-WingetPackage -Id "9N4066W2R5Q4" -Source "msstore" -AppxName "15863TomEnglert.RegionToShare"
-# Xodo PDF
-# Install-WingetPackage -Id "9WZDNCRDJXP4" -Source "msstore"
-# Disney
-# Install-WingetPackage -Id "9NXQXXLFST89" -Source "msstore"
+
+# === Optional / disabled ===
 # BiliBili
 # Install-WingetPackage -Id "XPDDVC6XTQQKMM" -Source "msstore"
+# Disney
+# Install-WingetPackage -Id "9NXQXXLFST89" -Source "msstore"
 # Samsung Notes
 # Install-WingetPackage -Id "9NBLGGH43VHV" -Source "msstore"
+# Xodo PDF
+# Install-WingetPackage -Id "9WZDNCRDJXP4" -Source "msstore"
 if ($global:WingetFailures.Count -eq 0) {
     Show-Success -Message "WinGet applications installed."
 } else {
