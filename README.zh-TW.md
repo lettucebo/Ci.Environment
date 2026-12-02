@@ -23,6 +23,7 @@
 - Microsoft WSL containers（`wslc`，WSL 3.0.5 以上；不使用 Docker Desktop）
 - Git 與 TortoiseGit
 - GitHub CLI（`gh`）與獨立的 GitHub Copilot CLI
+- Microsoft Intelligent Terminal（Windows 預設終端機）
 - herdr（coding agent 的終端工作區）與 [`kryptamine/herdr-auto-title`](https://github.com/kryptamine/herdr-auto-title) plugin
 - `MONEY-PC` 與 `MONEY-LP3` 透過 SSH 遠端使用 herdr，也支援手機 Moshi 經 OpenVPN 連線
 
@@ -114,7 +115,7 @@ iex (Invoke-RestMethod 'https://raw.githubusercontent.com/lettucebo/Ci.Environme
 
 ### 步驟 3：核心開發工具
 
-安裝核心開發工具與應用程式，包含 Go、Azure PowerShell（`Az`）、herdr，以及 herdr-auto-title plugin。既有且健康的 Azure PowerShell 會直接沿用；新安裝的 `Az` 會從受管的 `azure-powershell` repository 安裝至 `AllUsers`，安裝後再驗證；若失敗則記為警告，仍繼續步驟 3 的其餘工作。更新 WSL 並驗證 Microsoft `wslc` 3.0.5 以上；不再安裝 Docker Desktop。提升的容器安裝與清理入口需要既有 gsudo 2.6.1 以上。
+安裝核心開發工具與應用程式，包含 Go、Azure PowerShell（`Az`）、herdr，以及 herdr-auto-title plugin。既有且健康的 Azure PowerShell 會直接沿用；新安裝的 `Az` 會從受管的 `azure-powershell` repository 安裝至 `AllUsers`，安裝後再驗證；若失敗則記為警告，仍繼續步驟 3 的其餘工作。步驟 3 會安裝 Microsoft Intelligent Terminal，將 PowerShell 7 設為預設 profile，將設定好的 Nerd Font 套用到終端預設值，並將它設為 Windows 預設終端機；接著在 Microsoft Windows Terminal 未執行時，先以不覆寫既有備份的方式備份其 `settings.json`，再移除它（包含預載套件）。若 Windows Terminal 仍在執行，或移除前置檢查無法安全驗證，步驟 3 會保留它並以 `manual_action_required` 警告避免中斷目前工作階段。可使用 `wtai.exe` 或「開始」功能表項目直接開啟 Intelligent Terminal。更新 WSL 並驗證 Microsoft `wslc` 3.0.5 以上；不再安裝 Docker Desktop。提升的容器安裝與清理入口需要既有 gsudo 2.6.1 以上。
 
 [開啟 `03.Setup01.ps1`](./Environment/ENVIRONMENT-MONEY-INSTALL/03.Setup01.ps1)
 

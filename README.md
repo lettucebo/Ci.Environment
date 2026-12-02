@@ -23,6 +23,7 @@ Automated Windows development environment setup scripts using PowerShell, [WinGe
 - Microsoft WSL containers (`wslc`, WSL 3.0.5+; no Docker Desktop)
 - Git & TortoiseGit
 - GitHub CLI (`gh`) and the standalone GitHub Copilot CLI
+- Microsoft Intelligent Terminal (the default Windows terminal application)
 - herdr (terminal workspace for coding agents) and the [`kryptamine/herdr-auto-title`](https://github.com/kryptamine/herdr-auto-title) plugin
 - Remote herdr access on `MONEY-PC` and `MONEY-LP3` over SSH, including Moshi on a phone over OpenVPN
 
@@ -114,7 +115,7 @@ iex (Invoke-RestMethod 'https://raw.githubusercontent.com/lettucebo/Ci.Environme
 
 ### Step 3: Core Development Tools
 
-Install core development tools and applications, including Go, Azure PowerShell (`Az`), herdr, and the herdr-auto-title plugin. Healthy existing Azure PowerShell installs are reused; new `Az` installs are placed in `AllUsers` from the managed `azure-powershell` repository, verified after installation, and reported as a warning without stopping the remaining Step 3 work if setup fails. Update WSL and verify Microsoft `wslc` 3.0.5+; Docker Desktop is no longer installed. The existing gsudo installation must be 2.6.1+ for elevated container setup and cleanup.
+Install core development tools and applications, including Go, Azure PowerShell (`Az`), herdr, and the herdr-auto-title plugin. Healthy existing Azure PowerShell installs are reused; new `Az` installs are placed in `AllUsers` from the managed `azure-powershell` repository, verified after installation, and reported as a warning without stopping the remaining Step 3 work if setup fails. Step 3 installs Microsoft Intelligent Terminal, sets PowerShell 7 as its default profile, applies the configured Nerd Font to the terminal defaults, and sets it as the Windows default terminal application. It then removes Microsoft Windows Terminal (including its provisioned package) when it is not running, after backing up its existing `settings.json` without overwriting an earlier backup. If Windows Terminal is still open or the removal prechecks cannot be verified safely, Step 3 keeps it installed and reports a `manual_action_required` warning instead of interrupting the session. Use `wtai.exe` or the Start menu entry to open Intelligent Terminal directly. Update WSL and verify Microsoft `wslc` 3.0.5+; Docker Desktop is no longer installed. The existing gsudo installation must be 2.6.1+ for elevated container setup and cleanup.
 
 [Open `03.Setup01.ps1`](./Environment/ENVIRONMENT-MONEY-INSTALL/03.Setup01.ps1)
 
