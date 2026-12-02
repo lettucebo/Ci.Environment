@@ -12,7 +12,7 @@ Automated Windows development environment setup scripts using PowerShell, [WinGe
 - Server environment setup scripts
 - AI-powered development tools (Claude, GitHub Copilot)
 - Multiple .NET SDK versions (.NET Core 2.1 through .NET 10)
-- Performance-aware install: powerful workstations (`MONEY-PC`, `MONEY-SLS2`) get the full toolset, while thin-and-light laptops (the default, matched by computer name) skip heavy software (Visual Studio Enterprise + extensions, Docker Desktop + DB containers, Hyper-V/Sandbox, Power BI, SSMS, older .NET SDKs). WSL2 stays enabled on every host.
+- Performance-aware install: powerful workstations (`MONEY-PC`, `MONEY-SLS2`) get the full toolset, while thin-and-light laptops (the default, matched by computer name) skip heavy software (Visual Studio Enterprise + extensions, WSLc DB containers, Hyper-V/Sandbox, Power BI, SSMS, older .NET SDKs). WSL2 and Ubuntu stay enabled on every host.
 
 ## What's Included
 
@@ -20,7 +20,7 @@ Automated Windows development environment setup scripts using PowerShell, [WinGe
 - Visual Studio 2025 Enterprise
 - Visual Studio Code & VS Code Insiders
 - SQL Server Management Studio
-- Docker Desktop
+- Microsoft WSL containers (`wslc`, WSL 3.0.5+; no Docker Desktop)
 - Git & TortoiseGit
 - GitHub CLI (`gh`) and the standalone GitHub Copilot CLI
 - herdr (terminal workspace for coding agents) and the [`kryptamine/herdr-auto-title`](https://github.com/kryptamine/herdr-auto-title) plugin
@@ -113,7 +113,7 @@ iex (Invoke-RestMethod 'https://raw.githubusercontent.com/lettucebo/Ci.Environme
 
 ### Step 3: Core Development Tools
 
-Install core development tools and applications, including Go, herdr, and the herdr-auto-title plugin.
+Install core development tools and applications, including Go, herdr, and the herdr-auto-title plugin. Update WSL and verify Microsoft `wslc` 3.0.5+; Docker Desktop is no longer installed. The existing gsudo installation must be 2.6.1+ for elevated container setup and cleanup.
 
 [Open `03.Setup01.ps1`](./Environment/ENVIRONMENT-MONEY-INSTALL/03.Setup01.ps1)
 
@@ -123,13 +123,31 @@ iex (Invoke-RestMethod 'https://raw.githubusercontent.com/lettucebo/Ci.Environme
 
 ### Step 4: Additional Tools
 
-Install additional development tools and configurations. Run Step 3 first so the global Git signing key and GPG program are configured. At the next desktop sign-in, a per-user scheduled task waits 30 seconds and uses that signing key to open Gpg4win Pinentry when the key is locked. The passphrase remains in `gpg-agent` for at most seven days, with external password caching disabled; the task is registered but never run during installation. Inspect failures with `Get-ScheduledTaskInfo -TaskName StartGpgAgentAtLogon`: `0` means the key was unlocked or already cached, `20` means Git/GPG policy validation failed, and `21` means signing or Pinentry was cancelled or failed.
+Install additional development tools and configurations. Run Step 3 first so the global Git signing key and GPG program are configured. At the next desktop sign-in, a per-user scheduled task waits 30 seconds and uses that signing key to open Gpg4win Pinentry when the key is locked. The passphrase remains in `gpg-agent` for at most seven days, with external password caching disabled; the task is registered but never run during installation. Inspect failures with `Get-ScheduledTaskInfo -TaskName StartGpgAgentAtLogon`: `0` means the key was unlocked or already cached, `20` means Git/GPG policy validation failed, and `21` means signing or Pinentry was cancelled or failed. On `MONEY-PC` and `MONEY-SLS2`, Step 4 also creates SQL Server 2025 (`mssql2025`), Redis (`redis`) and PostgreSQL (`postgres`) with native wslc.
 
 [Open `04.Setup02.ps1`](./Environment/ENVIRONMENT-MONEY-INSTALL/04.Setup02.ps1)
 
 ```powershell
 iex (Invoke-RestMethod 'https://raw.githubusercontent.com/lettucebo/Ci.Environment/master/Environment/ENVIRONMENT-MONEY-INSTALL/04.Setup02.ps1')
 ```
+
+#### WSL containers
+
+Containers belong to the same account's **standard-user session**. Elevated setup and `Scripts\Cleanup.ps1` use a publisher/version-verified, Administrators/SYSTEM-only temporary gsudo copy to launch at Medium integrity; trust or identity failures require manual action, never an administrator-session fallback. For daily commands, open a **non-elevated terminal**:
+
+```powershell
+wslc version
+wslc container list --all --format json --no-trunc
+wslc container logs postgres
+wslc container stop postgres
+wslc container start postgres
+```
+
+Ports explicitly bind all interfaces (`0.0.0.0:1433`, `0.0.0.0:6379`, `0.0.0.0:5432`); access still depends on existing firewall/network rules. SQL Server uses `mssql2025-data:/var/opt/mssql`, PostgreSQL uses `postgres-data:/var/lib/postgresql` (the PostgreSQL 18+ parent directory); Redis has no additional volume. `CI_DEV_DB_PASSWORD` overrides the local-development password for newly created SQL/PostgreSQL containers. Reruns preserve compatible containers and data; conflicting settings require manual review, not replacement.
+
+`--restart always` restores previously started containers when the **standard-user wslc session** next starts, including potentially manually stopped containers; it is not `unless-stopped`. No logon task is added, so Windows sign-in alone does not guarantee startup. Cleanup asks for confirmation and only runs `image prune --all --force`, preserving containers and volumes.
+
+Existing Docker Desktop data is **not imported**. Setup never uninstalls Desktop or deletes its old data; the separately authorized cleanup on the current laptop is a one-time migration, not installer behavior. Native wslc is not a Docker API/Compose/Dev Containers compatibility layer. See [Microsoft's WSL containers documentation](https://learn.microsoft.com/windows/wsl/wsl-container).
 
 ### Step 5: Edge Extensions (Optional)
 

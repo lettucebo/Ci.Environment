@@ -12,7 +12,7 @@
 - 伺服器環境設定腳本
 - AI 輔助開發工具（Claude、GitHub Copilot）
 - 多版本 .NET SDK 支援（.NET Core 2.1 至 .NET 10）
-- 依效能分層安裝：強力工作站（`MONEY-PC`、`MONEY-SLS2`）安裝完整工具集，輕薄筆電（預設，依電腦名稱判斷）則略過重量級軟體（Visual Studio Enterprise 與擴充、Docker Desktop 與資料庫容器、Hyper-V/Sandbox、Power BI、SSMS、舊版 .NET SDK）；WSL2 於所有機器皆保留啟用。
+- 依效能分層安裝：強力工作站（`MONEY-PC`、`MONEY-SLS2`）安裝完整工具集，輕薄筆電（預設，依電腦名稱判斷）則略過重量級軟體（Visual Studio Enterprise 與擴充、WSLc 資料庫容器、Hyper-V/Sandbox、Power BI、SSMS、舊版 .NET SDK）；所有機器皆保留 WSL2 與 Ubuntu。
 
 ## 包含工具
 
@@ -20,7 +20,7 @@
 - Visual Studio 2025 Enterprise
 - Visual Studio Code 與 VS Code Insiders
 - SQL Server Management Studio
-- Docker Desktop
+- Microsoft WSL containers（`wslc`，WSL 3.0.5 以上；不使用 Docker Desktop）
 - Git 與 TortoiseGit
 - GitHub CLI（`gh`）與獨立的 GitHub Copilot CLI
 - herdr（coding agent 的終端工作區）與 [`kryptamine/herdr-auto-title`](https://github.com/kryptamine/herdr-auto-title) plugin
@@ -113,7 +113,7 @@ iex (Invoke-RestMethod 'https://raw.githubusercontent.com/lettucebo/Ci.Environme
 
 ### 步驟 3：核心開發工具
 
-安裝核心開發工具與應用程式，包含 Go、herdr，以及 herdr-auto-title plugin。
+安裝核心開發工具與應用程式，包含 Go、herdr，以及 herdr-auto-title plugin。更新 WSL 並驗證 Microsoft `wslc` 3.0.5 以上；不再安裝 Docker Desktop。提升的容器安裝與清理入口需要既有 gsudo 2.6.1 以上。
 
 [開啟 `03.Setup01.ps1`](./Environment/ENVIRONMENT-MONEY-INSTALL/03.Setup01.ps1)
 
@@ -123,13 +123,31 @@ iex (Invoke-RestMethod 'https://raw.githubusercontent.com/lettucebo/Ci.Environme
 
 ### 步驟 4：附加工具
 
-安裝附加開發工具與設定。請先執行步驟 3，設定全域 Git 簽署金鑰與 GPG 程式。下次登入桌面時，專用的使用者排程會延遲 30 秒，並在該金鑰鎖定時開啟 Gpg4win Pinentry。密碼最多由 `gpg-agent` 記憶七天，外部密碼快取已停用；安裝時只註冊排程，不會執行。可用 `Get-ScheduledTaskInfo -TaskName StartGpgAgentAtLogon` 檢查結果：`0` 代表已解鎖或原已快取、`20` 代表 Git/GPG 政策驗證失敗、`21` 代表簽署或 Pinentry 被取消或失敗。
+安裝附加開發工具與設定。請先執行步驟 3，設定全域 Git 簽署金鑰與 GPG 程式。下次登入桌面時，專用的使用者排程會延遲 30 秒，並在該金鑰鎖定時開啟 Gpg4win Pinentry。密碼最多由 `gpg-agent` 記憶七天，外部密碼快取已停用；安裝時只註冊排程，不會執行。可用 `Get-ScheduledTaskInfo -TaskName StartGpgAgentAtLogon` 檢查結果：`0` 代表已解鎖或原已快取、`20` 代表 Git/GPG 政策驗證失敗、`21` 代表簽署或 Pinentry 被取消或失敗。在 `MONEY-PC`、`MONEY-SLS2`，步驟 4 也會使用原生 wslc 建立 SQL Server 2025（`mssql2025`）、Redis（`redis`）與 PostgreSQL（`postgres`）。
 
 [開啟 `04.Setup02.ps1`](./Environment/ENVIRONMENT-MONEY-INSTALL/04.Setup02.ps1)
 
 ```powershell
 iex (Invoke-RestMethod 'https://raw.githubusercontent.com/lettucebo/Ci.Environment/master/Environment/ENVIRONMENT-MONEY-INSTALL/04.Setup02.ps1')
 ```
+
+#### WSL containers
+
+容器屬於同帳號的**一般權限 session**。提升的安裝入口與 `Scripts\Cleanup.ps1` 會使用已驗證發行者與版本、僅 Administrators/SYSTEM 可存取的 gsudo 暫存副本，以 Medium integrity 啟動；信任或身分驗證失敗時回報人工處理，絕不退回管理員 session。日常操作請開啟**非管理員終端**：
+
+```powershell
+wslc version
+wslc container list --all --format json --no-trunc
+wslc container logs postgres
+wslc container stop postgres
+wslc container start postgres
+```
+
+Ports 明確綁定所有介面（`0.0.0.0:1433`、`0.0.0.0:6379`、`0.0.0.0:5432`），連線仍受既有防火牆與網路規則限制。SQL Server 使用 `mssql2025-data:/var/opt/mssql`，PostgreSQL 使用 `postgres-data:/var/lib/postgresql`（PostgreSQL 18 以上的父目錄）；Redis 不額外新增資料卷。`CI_DEV_DB_PASSWORD` 可覆寫新建 SQL/PostgreSQL 容器的本機開發密碼。重跑會保留相容容器與資料；設定衝突須人工確認，不會自動替換。
+
+`--restart always` 會在**一般權限 wslc session** 下次啟動時恢復曾啟動的容器，也可能包含手動停止的容器，並非 `unless-stopped`。不新增登入排程，因此登入 Windows 不保證啟動容器。日常清理確認後只執行 `image prune --all --force`，保留 containers 與 volumes。
+
+既有 Docker Desktop 資料**不會匯入**。安裝腳本不解除安裝 Desktop，也不刪除其舊資料；目前筆電另行授權的清除僅是本次遷移，不是安裝預設行為。原生 wslc 不提供 Docker API/Compose/Dev Containers 相容層。請參閱 [Microsoft WSL containers 文件](https://learn.microsoft.com/windows/wsl/wsl-container)。
 
 ### 步驟 5：Edge 擴充功能（選擇性）
 

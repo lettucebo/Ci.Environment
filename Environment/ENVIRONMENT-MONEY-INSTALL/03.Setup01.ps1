@@ -809,7 +809,6 @@ Install-WingetPackage -Id "GitHub.cli"
 Install-WingetPackage -Id "Daum.PotPlayer"
 # ShareX - screenshot + screen recording (free & open source; replaces the paid, version-pinned Snagit)
 Install-WingetPackage -Id "ShareX.ShareX"
-if ($isPowerfulPc) { Install-WingetPackage -Id "Docker.DockerDesktop" }  # heavy: WSL2/VM backend, constant RAM
 Install-WingetPackage -Id "CoreyButler.NVMforWindows"
 Install-WingetPackage -Id "Microsoft.Azure.StorageExplorer"
 Install-WingetPackage -Id "Microsoft.AzureCLI"
@@ -1365,6 +1364,7 @@ symbol = " "
 format = "on [$symbol($subscription)]($style) "
 
 [docker_context]
+disabled = true
 symbol = " "
 
 [terraform]
@@ -1628,6 +1628,85 @@ try {
     Show-Warning -Message "PowerShell profile was not configured; manual action required: $($_.Exception.Message)"
 }
 
+function Invoke-WslcProcess {
+    param([string]$Executable, [string[]]$ArgumentList, [int]$TimeoutSeconds = 30)
+    $ErrorActionPreference = 'Stop'
+    $process = $null
+    try {
+        $start = [Diagnostics.ProcessStartInfo]::new()
+        $start.FileName = $Executable
+        $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
+        $start.WorkingDirectory = [Environment]::GetFolderPath('UserProfile')
+        $start.RedirectStandardInput = $true
+        $start.RedirectStandardOutput = $true
+        $start.RedirectStandardError = $true
+        foreach ($argument in $ArgumentList) { $start.ArgumentList.Add($argument) }
+        $process = [Diagnostics.Process]::new()
+        $process.StartInfo = $start
+        if (-not $process.Start()) { throw 'WSLc CLI could not start.' }
+        $process.StandardInput.Close()
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
+            $process.Kill()
+            return [pscustomobject]@{ ExitCode = -1; StdOut = ''; StdErr = 'CLI timeout; backend completion is unknown. Do not blindly retry mutations.' }
+        }
+        if (-not $stdout.Wait(5000) -or -not $stderr.Wait(5000)) { throw 'CLI output timed out.' }
+        return [pscustomobject]@{ ExitCode = $process.ExitCode; StdOut = $stdout.Result; StdErr = $stderr.Result }
+    } catch {
+        return [pscustomobject]@{ ExitCode = -1; StdOut = ''; StdErr = 'CLI invocation failed.' }
+    } finally {
+        if ($null -ne $process) { $process.Dispose() }
+    }
+}
+
+function Test-WslcMicrosoftBinary {
+    param([string]$Path)
+    $ErrorActionPreference = 'Stop'
+    try {
+        $expected = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'WSL\wslc.exe'
+        if ($Path -cne $expected) { return $false }
+        $current = $Path
+        while ($current) {
+            $item = Get-Item -LiteralPath $current -Force -ErrorAction Stop
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
+            $acl = Get-Acl -LiteralPath $current -ErrorAction Stop
+            $trusted = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+            if ($trusted -notcontains $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) { return $false }
+            foreach ($ace in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+                if ($ace.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) { continue }
+                $sid = $ace.IdentityReference.Value
+                $write = [Security.AccessControl.FileSystemRights]'WriteData,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership'
+                if ($ace.AccessControlType -eq 'Allow' -and ($ace.FileSystemRights -band $write) -and $trusted -notcontains $sid) { return $false }
+            }
+            if ($current -eq [IO.Path]::GetPathRoot($current)) { break }
+            $current = Split-Path $current -Parent
+        }
+        $signature = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
+        return ($signature.Status -eq 'Valid' -and $signature.SignerCertificate.Subject -match '(^|,\s*)O=Microsoft Corporation(,|$)')
+    } catch { return $false }
+}
+
+function Get-WslcExecutable {
+    param([version]$MinimumVersion = [version]'3.0.5')
+    $ErrorActionPreference = 'Stop'
+    try {
+        $path = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'WSL\wslc.exe'
+        if (-not (Test-WslcMicrosoftBinary -Path $path)) { throw 'A trusted Microsoft WSL installation was not found.' }
+        $result = Invoke-WslcProcess -Executable $path -ArgumentList @('version') -TimeoutSeconds 30
+        $version = $null
+        if ($result.ExitCode -ne 0 -or $result.StdOut.Trim() -notmatch '^wslc (\d+\.\d+\.\d+(?:\.\d+)?)$' -or
+            -not [version]::TryParse($Matches[1], [ref]$version) -or $version -lt $MinimumVersion) {
+            throw "WSL containers requires WSL / wslc $MinimumVersion or newer."
+        }
+        return $path
+    } catch {
+        Add-StepWarning -Item 'WSLc.Prerequisite' -Status 'manual_action_required' -Message $_.Exception.Message
+        return $null
+    }
+}
+
 ## Install WSL2 Kernel udpate
 ## reference: https://dev.to/smashse/wsl-chocolatey-powershell-winget-1d6p
 ## https://github.com/microsoft/WSL/issues/5014#issuecomment-692432322
@@ -1637,6 +1716,9 @@ Show-Info -Message "Install WSL2 Kernel update" -Emoji "🐧" -Color "Green"
 #Start-Process $PSScriptRoot\wsl_update_x64.msi -ArgumentList '/quiet' -Wait
 ##### https://github.com/microsoft/WSL/issues/7857#issuecomment-999935343
 wsl --update
+if ($LASTEXITCODE -ne 0) {
+    Add-StepWarning -Item 'WSL.Update' -Message "wsl --update failed (exit $LASTEXITCODE)."
+}
 # & curl.exe -f -o wsl_update_x64.msi "https://wslstorestorage.blob.core.windows.net/wslblob/wsl_update_x64.msi"
 # powershell -Command "Start-Process msiexec -Wait -ArgumentList '/a ""wsl_update_x64.msi"" /quiet /qn TARGETDIR=""C:\Temp""'"
 # Copy-Item -Path "$env:TEMP\System32\lxss" -Destination "C:\System32" -Recurse
@@ -1646,6 +1728,10 @@ wsl --update
 ## Set wsl default version to 2
 Show-Info -Message "Set WSL default version to 2" -Emoji "🐧" -Color "Green"
 wsl --set-default-version 2
+if ($LASTEXITCODE -ne 0) {
+    Add-StepWarning -Item 'WSL.DefaultVersion' -Message "wsl --set-default-version failed (exit $LASTEXITCODE)."
+}
+if (Get-WslcExecutable) { Show-Success -Message 'WSL containers prerequisite verified (3.0.5+).' }
 
 # Claude Code
 irm https://claude.ai/install.ps1 | iex
