@@ -37,6 +37,7 @@ Automated Windows development environment setup scripts using PowerShell, [WinGe
 
 ### Cloud & DevOps
 - Azure CLI & Azure Functions Core Tools
+- Azure PowerShell (`Az` module)
 - Azure Storage Explorer
 - Terraform
 
@@ -113,7 +114,7 @@ iex (Invoke-RestMethod 'https://raw.githubusercontent.com/lettucebo/Ci.Environme
 
 ### Step 3: Core Development Tools
 
-Install core development tools and applications, including Go, herdr, and the herdr-auto-title plugin. Update WSL and verify Microsoft `wslc` 3.0.5+; Docker Desktop is no longer installed. The existing gsudo installation must be 2.6.1+ for elevated container setup and cleanup.
+Install core development tools and applications, including Go, Azure PowerShell (`Az`), herdr, and the herdr-auto-title plugin. Healthy existing Azure PowerShell installs are reused; new `Az` installs are placed in `AllUsers` from the managed `azure-powershell` repository, verified after installation, and reported as a warning without stopping the remaining Step 3 work if setup fails. Update WSL and verify Microsoft `wslc` 3.0.5+; Docker Desktop is no longer installed. The existing gsudo installation must be 2.6.1+ for elevated container setup and cleanup.
 
 [Open `03.Setup01.ps1`](./Environment/ENVIRONMENT-MONEY-INSTALL/03.Setup01.ps1)
 

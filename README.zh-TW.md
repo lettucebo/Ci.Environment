@@ -37,6 +37,7 @@
 
 ### 雲端與 DevOps
 - Azure CLI 與 Azure Functions Core Tools
+- Azure PowerShell（`Az` 模組）
 - Azure Storage Explorer
 - Terraform
 
@@ -113,7 +114,7 @@ iex (Invoke-RestMethod 'https://raw.githubusercontent.com/lettucebo/Ci.Environme
 
 ### 步驟 3：核心開發工具
 
-安裝核心開發工具與應用程式，包含 Go、herdr，以及 herdr-auto-title plugin。更新 WSL 並驗證 Microsoft `wslc` 3.0.5 以上；不再安裝 Docker Desktop。提升的容器安裝與清理入口需要既有 gsudo 2.6.1 以上。
+安裝核心開發工具與應用程式，包含 Go、Azure PowerShell（`Az`）、herdr，以及 herdr-auto-title plugin。既有且健康的 Azure PowerShell 會直接沿用；新安裝的 `Az` 會從受管的 `azure-powershell` repository 安裝至 `AllUsers`，安裝後再驗證；若失敗則記為警告，仍繼續步驟 3 的其餘工作。更新 WSL 並驗證 Microsoft `wslc` 3.0.5 以上；不再安裝 Docker Desktop。提升的容器安裝與清理入口需要既有 gsudo 2.6.1 以上。
 
 [開啟 `03.Setup01.ps1`](./Environment/ENVIRONMENT-MONEY-INSTALL/03.Setup01.ps1)
 

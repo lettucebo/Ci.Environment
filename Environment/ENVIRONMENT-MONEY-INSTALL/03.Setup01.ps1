@@ -1153,19 +1153,252 @@ if (Test-InstalledApplication -DisplayNamePattern 'SayIt*') {
 # Dell Bluetooth
 # https://www.dell.com/community/XPS/XPS-9310-Bluetooth-lag-with-Logitech-MX-Keys-MX-Master-3/m-p/7795277/highlight/true#M77883
 
-## Install Nuget Provider
-Show-Info -Message "Install Nuget Provider" -Emoji "📦"
-Install-PackageProvider -Name NuGet -Force
-Show-Success -Message "Nuget Provider installed."
+function Test-AzModuleRuntimeFiles {
+    param(
+        [Parameter(Mandatory)][string]$ManifestPath,
+        [Parameter(Mandatory)][System.Collections.IDictionary]$ManifestData
+    )
+
+    $moduleRoot = [IO.Path]::GetFullPath([IO.Path]::GetDirectoryName($ManifestPath))
+    $moduleRootWithSeparator = $moduleRoot.TrimEnd('\') + '\'
+    $scriptModulePaths = @()
+    foreach ($manifestKey in @('RootModule', 'NestedModules', 'ScriptsToProcess')) {
+        if (-not $ManifestData.Contains($manifestKey) -or $null -eq $ManifestData[$manifestKey]) { continue }
+        foreach ($entry in @($ManifestData[$manifestKey])) {
+            $entryName = if ($entry -is [System.Collections.IDictionary]) {
+                [string]$entry['ModuleName']
+            } else {
+                [string]$entry
+            }
+            if ([string]::IsNullOrWhiteSpace($entryName) -or
+                (-not $entryName.EndsWith('.psm1', [StringComparison]::OrdinalIgnoreCase) -and
+                    -not $entryName.EndsWith('.ps1', [StringComparison]::OrdinalIgnoreCase))) {
+                continue
+            }
+            $candidatePath = if ([IO.Path]::IsPathRooted($entryName)) {
+                $entryName
+            } else {
+                Join-Path $moduleRoot $entryName
+            }
+            $candidatePath = [IO.Path]::GetFullPath($candidatePath)
+            if ($candidatePath.StartsWith($moduleRootWithSeparator, [StringComparison]::OrdinalIgnoreCase) -and
+                (Test-Path -LiteralPath $candidatePath -PathType Leaf)) {
+                $scriptModulePaths += $candidatePath
+            }
+        }
+    }
+
+    foreach ($scriptPath in $scriptModulePaths | Select-Object -Unique) {
+        $parseTokens = $null
+        $parseErrors = $null
+        $scriptAst = [System.Management.Automation.Language.Parser]::ParseFile(
+            $scriptPath, [ref]$parseTokens, [ref]$parseErrors
+        )
+        if ($parseErrors.Count -ne 0) { return $false }
+
+        $importCommands = @($scriptAst.FindAll({
+                    param($node)
+                    $node -is [System.Management.Automation.Language.CommandAst] -and
+                        $node.GetCommandName() -eq 'Import-Module'
+                }, $true))
+        foreach ($command in $importCommands) {
+            $runtimeReferences = @($command.FindAll({
+                        param($node)
+                        $node -is [System.Management.Automation.Language.StringConstantExpressionAst] -and
+                            $node.Value -match '\.(?:dll|psd1|psm1)$'
+                    }, $true))
+            foreach ($reference in $runtimeReferences) {
+                $runtimePath = [IO.Path]::GetFullPath((Join-Path ([IO.Path]::GetDirectoryName($scriptPath)) $reference.Value))
+                if ($runtimePath.StartsWith($moduleRootWithSeparator, [StringComparison]::OrdinalIgnoreCase) -and
+                    -not (Test-Path -LiteralPath $runtimePath -PathType Leaf)) {
+                    return $false
+                }
+            }
+        }
+    }
+
+    return $true
+}
+
+function Get-VerifiedAzModule {
+    param(
+        [switch]$RequireAllUsers,
+        [switch]$Refresh
+    )
+
+    $allUsersRoot = [IO.Path]::GetFullPath((Join-Path $env:ProgramFiles 'PowerShell\Modules')).TrimEnd('\') + '\'
+    $moduleParams = @{
+        Name          = 'Az'
+        ListAvailable = $true
+        ErrorAction   = 'SilentlyContinue'
+    }
+    if ($Refresh) { $moduleParams['Refresh'] = $true }
+    $candidates = @(Get-Module @moduleParams | Sort-Object Version -Descending)
+
+    foreach ($candidate in $candidates) {
+        if ($RequireAllUsers) {
+            $candidateBase = [IO.Path]::GetFullPath($candidate.ModuleBase)
+            if (-not $candidateBase.StartsWith($allUsersRoot, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        }
+        if (-not $candidate.Path -or
+            -not $candidate.Path.EndsWith('.psd1', [StringComparison]::OrdinalIgnoreCase) -or
+            -not (Test-Path -LiteralPath $candidate.Path -PathType Leaf)) {
+            continue
+        }
+
+        try {
+            $null = Test-ModuleManifest -Path $candidate.Path -ErrorAction Stop
+            $manifestData = Import-PowerShellDataFile -Path $candidate.Path -ErrorAction Stop
+            if (-not (Test-AzModuleRuntimeFiles -ManifestPath $candidate.Path -ManifestData $manifestData)) { continue }
+        } catch {
+            continue
+        }
+
+        # Az declares its rollup dependencies in ModuleList, while older modules may use RequiredModules.
+        $dependencies = @()
+        foreach ($manifestKey in @('RequiredModules', 'ModuleList')) {
+            if ($manifestData.ContainsKey($manifestKey) -and $null -ne $manifestData[$manifestKey]) {
+                $dependencies += @($manifestData[$manifestKey])
+            }
+        }
+        if ($dependencies.Count -eq 0) { continue }
+
+        $allDependenciesHealthy = $true
+        foreach ($dependency in $dependencies) {
+            $isNamedDependency = $dependency -is [string] -and
+                -not [string]::IsNullOrWhiteSpace($dependency)
+            $isModuleSpecification = $dependency -is [System.Collections.IDictionary] -and
+                -not [string]::IsNullOrWhiteSpace([string]$dependency['ModuleName'])
+            if (-not ($isNamedDependency -or $isModuleSpecification)) {
+                $allDependenciesHealthy = $false
+                break
+            }
+
+            try {
+                $matchedDependencies = @(Get-Module -FullyQualifiedName $dependency -ListAvailable -ErrorAction Stop |
+                        Sort-Object Version -Descending)
+            } catch {
+                $allDependenciesHealthy = $false
+                break
+            }
+            if ($RequireAllUsers) {
+                $matchedDependencies = @($matchedDependencies | Where-Object {
+                        $_.ModuleBase -and
+                            [IO.Path]::GetFullPath($_.ModuleBase).StartsWith($allUsersRoot, [StringComparison]::OrdinalIgnoreCase)
+                    })
+            }
+
+            $healthyDependency = $false
+            foreach ($matchedDependency in $matchedDependencies) {
+                if (-not $matchedDependency.Path -or
+                    -not $matchedDependency.Path.EndsWith('.psd1', [StringComparison]::OrdinalIgnoreCase) -or
+                    -not (Test-Path -LiteralPath $matchedDependency.Path -PathType Leaf)) {
+                    continue
+                }
+                try {
+                    $null = Test-ModuleManifest -Path $matchedDependency.Path -ErrorAction Stop
+                    $dependencyManifest = Import-PowerShellDataFile -Path $matchedDependency.Path -ErrorAction Stop
+                    if (-not (Test-AzModuleRuntimeFiles -ManifestPath $matchedDependency.Path -ManifestData $dependencyManifest)) {
+                        continue
+                    }
+                    $healthyDependency = $true
+                    break
+                } catch {
+                    continue
+                }
+            }
+            if (-not $healthyDependency) {
+                $allDependenciesHealthy = $false
+                break
+            }
+        }
+
+        if ($allDependenciesHealthy) { return $candidate }
+    }
+
+    return $null
+}
+
+function Get-VerifiedAzurePowerShellRepository {
+    param([Parameter(Mandatory)][string]$RepositoriesPath)
+
+    $repositories = Import-Clixml -LiteralPath $RepositoriesPath -ErrorAction Stop
+    if ($repositories -isnot [System.Collections.IDictionary]) {
+        throw "PowerShellGet repository configuration '$RepositoriesPath' is not a repository dictionary."
+    }
+    foreach ($repositoryEntry in $repositories.Values) {
+        if (-not $repositoryEntry.PSObject.Properties['ScriptSourceLocation']) {
+            throw 'PowerShellGet repository configuration uses a legacy format that would be migrated on read.'
+        }
+    }
+    if (-not $repositories.Contains('azure-powershell')) {
+        throw "Repository 'azure-powershell' was not found at '$RepositoriesPath'."
+    }
+
+    $repository = $repositories['azure-powershell']
+    $expectedSourceLocation = 'https://packagefeedproxy.microsoft.io/powershell/v2'
+
+    $runtimeRepository = Get-PSRepository -Name 'azure-powershell' -ErrorAction Stop
+    foreach ($repositoryCandidate in @($repository, $runtimeRepository)) {
+        if ($repositoryCandidate.Name -ne 'azure-powershell' -or
+            [string]::Compare(([string]$repositoryCandidate.SourceLocation).TrimEnd('/'), $expectedSourceLocation, [StringComparison]::OrdinalIgnoreCase) -ne 0 -or
+            [string]::Compare(([string]$repositoryCandidate.ScriptSourceLocation).TrimEnd('/'), $expectedSourceLocation, [StringComparison]::OrdinalIgnoreCase) -ne 0) {
+            throw "Repository 'azure-powershell' is not configured to use the managed source '$expectedSourceLocation'."
+        }
+        if ($repositoryCandidate.InstallationPolicy -ne 'Trusted' -or
+            $repositoryCandidate.PackageManagementProvider -ne 'NuGet') {
+            throw "Repository 'azure-powershell' must be Trusted and use the NuGet provider."
+        }
+    }
+
+    return $runtimeRepository
+}
 
 # Install Azure PowerShell
 Show-Section -Message "Install Azure PowerShell" -Emoji "☁️" -Color "Green"
-if ($PSVersionTable.PSEdition -eq 'Desktop' -and (Get-Module -Name AzureRM -ListAvailable)) {
-    # Do nothing
+$installedAz = Get-VerifiedAzModule
+if ($installedAz) {
+    Show-Info -Message "Azure PowerShell (Az $($installedAz.Version)) is already installed and verified; skipping." -Emoji "⏭️"
 } else {
-    # Install-Module -Name Az -AllowClobber -Force
+    try {
+        $nugetProvider = Get-PackageProvider -Name NuGet -ListAvailable -ErrorAction SilentlyContinue |
+            Where-Object { $_.Version -ge [version]'2.8.5.201' } |
+            Sort-Object Version -Descending |
+            Select-Object -First 1
+        if (-not $nugetProvider) {
+            throw 'Built-in NuGet PackageProvider (>= 2.8.5.201) was not found in PowerShell 7.'
+        }
+
+        $repositoriesPath = Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\PowerShell\PowerShellGet\PSRepositories.xml'
+        if (-not (Test-Path -LiteralPath $repositoriesPath -PathType Leaf)) {
+            throw "PowerShellGet repository configuration not found at '$repositoriesPath'."
+        }
+        $null = Get-VerifiedAzurePowerShellRepository -RepositoriesPath $repositoriesPath
+
+        $installParams = @{
+            Name          = 'Az'
+            Repository    = 'azure-powershell'
+            Scope         = 'AllUsers'
+            AllowClobber  = $true
+            AcceptLicense = $true
+            Force         = $true
+            Confirm       = $false
+            ErrorAction   = 'Stop'
+        }
+        if ((Get-Command Install-Module -ErrorAction Stop).Parameters.ContainsKey('ProgressAction')) {
+            $installParams['ProgressAction'] = 'SilentlyContinue'
+        }
+        Install-Module @installParams
+
+        $installedAz = Get-VerifiedAzModule -RequireAllUsers -Refresh
+        if (-not $installedAz) {
+            throw 'Install-Module completed, but a healthy Az module installation could not be verified under PowerShell AllUsers Modules.'
+        }
+        Show-Success -Message "Azure PowerShell (Az $($installedAz.Version)) installed and verified."
+    } catch {
+        Add-StepWarning -Item 'AzurePowerShell' -Message "Failed to install Azure PowerShell (Az): $($_.Exception.Message)"
+    }
 }
-Show-Success -Message "Azure PowerShell checked."
 
 # File Explorer show hidden file and file extensions
 Show-Section -Message "File Explorer: Show Hidden Files and Extensions" -Emoji "🗂️" -Color "Green"
