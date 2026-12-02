@@ -593,59 +593,58 @@ try {
 
 # [3/9] Install Visual Studio extensions — powerful hosts only (they require VS Enterprise,
 # which 03.Setup01.ps1 only installs on powerful hosts).
-if ($isPowerfulPc) {
-# [3/9] Install Visual Studio extensions via helper script
 Show-Section -Message "[3/9] Install Visual Studio Extensions" -Emoji "🧩" -Color "Green"
-# Under `iex`, $PSScriptRoot is empty, so "$PSScriptRoot\install-vsix.ps1" would resolve to the
-# drive root (and could pick up a stale copy). Download to an Administrators-only directory.
-$vsixTempDir = $null
-$localVsixInstallScript = if ([string]::IsNullOrEmpty($PSScriptRoot)) { $null } else { Join-Path $PSScriptRoot "install-vsix.ps1" }
-$downloadVsixInstallScript = -not $localVsixInstallScript -or -not (Test-Path -LiteralPath $localVsixInstallScript)
-if ($downloadVsixInstallScript) {
-    $vsixTempDir = New-ProtectedInstallerDirectory -Prefix 'CiEnvironmentVsix'
-    $vsixInstallScript = New-ProtectedInstallerFile -Directory $vsixTempDir -Name 'install-vsix.ps1'
-} else {
-    $vsixInstallScript = $localVsixInstallScript
-}
-
-# Check if local install-vsix.ps1 exists, otherwise download from GitHub (fallback for remote execution)
-if ($downloadVsixInstallScript) {
-    Show-Info -Message "Downloading install-vsix.ps1 from GitHub..." -Emoji "⬇️"
-    # Note: Using 'master' branch as it is the default branch for this repository
-    $vsixScriptUrl = "https://raw.githubusercontent.com/lettucebo/Ci.Environment/master/Environment/ENVIRONMENT-MONEY-INSTALL/install-vsix.ps1"
-    Invoke-WebRequest -Uri $vsixScriptUrl -OutFile $vsixInstallScript
-}
-
-# Install each extension with a 5-minute timeout to prevent hanging. install-vsix.ps1 exits
-# non-zero on a hard failure (download / VS-not-found), so track and report honestly instead
-# of unconditionally claiming success.
-# Note: GitHub Copilot is built into Visual Studio 17.10+ (component Component.GitHub.Copilot);
-# the GitHub.copilotvs Marketplace VSIX (only compatible with VS 17.8-17.9) is intentionally omitted.
-$vsixExtensions = @(
-    "MadsKristensen.FileIcons",
-    "MadsKristensen.ZenCoding",
-    "MadsKristensen.EditorConfig",
-    "MadsKristensen.Tweaks",
-    "ErikEJ.EFCorePowerTools",
-    "MadsKristensen.RainbowBraces",
-    "NikolayBalakin.Outputenhancer"
-)
-$vsixFailed = @()
-foreach ($ext in $vsixExtensions) {
-    try {
-        & $vsixInstallScript -PackageName $ext -TimeoutSeconds 300
-        if ($LASTEXITCODE -ne 0) { $vsixFailed += $ext }
-    } catch {
-        Show-Warning -Message "install-vsix.ps1 threw for ${ext}: $($_.Exception.Message)"
-        $vsixFailed += $ext
+if ($isPowerfulPc) {
+    # Under `iex`, $PSScriptRoot is empty, so "$PSScriptRoot\install-vsix.ps1" would resolve to the
+    # drive root (and could pick up a stale copy). Download to an Administrators-only directory.
+    $vsixTempDir = $null
+    $localVsixInstallScript = if ([string]::IsNullOrEmpty($PSScriptRoot)) { $null } else { Join-Path $PSScriptRoot "install-vsix.ps1" }
+    $downloadVsixInstallScript = -not $localVsixInstallScript -or -not (Test-Path -LiteralPath $localVsixInstallScript)
+    if ($downloadVsixInstallScript) {
+        $vsixTempDir = New-ProtectedInstallerDirectory -Prefix 'CiEnvironmentVsix'
+        $vsixInstallScript = New-ProtectedInstallerFile -Directory $vsixTempDir -Name 'install-vsix.ps1'
+    } else {
+        $vsixInstallScript = $localVsixInstallScript
     }
-}
-if ($vsixFailed.Count -eq 0) {
-    Show-Success -Message "Visual Studio extensions installed."
-} else {
-    Add-StepWarning -Item 'VisualStudio.Extensions' -Message "$($vsixFailed.Count) VS extension(s) did not install cleanly: $($vsixFailed -join ', ')"
-}
-if ($vsixTempDir) { Remove-Item -LiteralPath $vsixTempDir -Recurse -Force -ErrorAction SilentlyContinue }
+
+    # Check if local install-vsix.ps1 exists, otherwise download from GitHub (fallback for remote execution)
+    if ($downloadVsixInstallScript) {
+        Show-Info -Message "Downloading install-vsix.ps1 from GitHub..." -Emoji "⬇️"
+        # Note: Using 'master' branch as it is the default branch for this repository
+        $vsixScriptUrl = "https://raw.githubusercontent.com/lettucebo/Ci.Environment/master/Environment/ENVIRONMENT-MONEY-INSTALL/install-vsix.ps1"
+        Invoke-WebRequest -Uri $vsixScriptUrl -OutFile $vsixInstallScript
+    }
+
+    # Install each extension with a 5-minute timeout to prevent hanging. install-vsix.ps1 exits
+    # non-zero on a hard failure (download / VS-not-found), so track and report honestly instead
+    # of unconditionally claiming success.
+    # Note: GitHub Copilot is built into Visual Studio 17.10+ (component Component.GitHub.Copilot);
+    # the GitHub.copilotvs Marketplace VSIX (only compatible with VS 17.8-17.9) is intentionally omitted.
+    $vsixExtensions = @(
+        "MadsKristensen.FileIcons",
+        "MadsKristensen.ZenCoding",
+        "MadsKristensen.EditorConfig",
+        "MadsKristensen.Tweaks",
+        "ErikEJ.EFCorePowerTools",
+        "MadsKristensen.RainbowBraces",
+        "NikolayBalakin.Outputenhancer"
+    )
+    $vsixFailed = @()
+    foreach ($ext in $vsixExtensions) {
+        try {
+            & $vsixInstallScript -PackageName $ext -TimeoutSeconds 300
+            if ($LASTEXITCODE -ne 0) { $vsixFailed += $ext }
+        } catch {
+            Show-Warning -Message "install-vsix.ps1 threw for ${ext}: $($_.Exception.Message)"
+            $vsixFailed += $ext
+        }
+    }
+    if ($vsixFailed.Count -eq 0) {
+        Show-Success -Message "Visual Studio extensions installed."
+    } else {
+        Add-StepWarning -Item 'VisualStudio.Extensions' -Message "$($vsixFailed.Count) VS extension(s) did not install cleanly: $($vsixFailed -join ', ')"
+    }
+    if ($vsixTempDir) { Remove-Item -LiteralPath $vsixTempDir -Recurse -Force -ErrorAction SilentlyContinue }
 } else {
     Show-Info -Message "Thin-and-light host; skipping Visual Studio extensions (no VS Enterprise here)." -Emoji "🪶"
 }
