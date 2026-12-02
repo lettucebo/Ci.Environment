@@ -141,7 +141,7 @@ function Set-ProtectedInstallerAcl {
     $acl = New-ProtectedInstallerSecurity -Directory ([bool]$item.PSIsContainer)
     Set-Acl -LiteralPath $Path -AclObject $acl -ErrorAction Stop
     $level = if ($item.PSIsContainer) { '(OI)(CI)H' } else { 'H' }
-    & icacls.exe $Path /setintegritylevel $level /q | Out-Null
+    & (Join-Path ([Environment]::SystemDirectory) 'icacls.exe') $Path /setintegritylevel $level /q | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "Could not set High integrity on installer path: $Path" }
 }
 
@@ -149,8 +149,12 @@ function New-ProtectedInstallerDirectory {
     param([string]$Prefix = 'CiEnvironmentInstaller')
     $path = Join-Path $env:ProgramData ("{0}-{1}" -f $Prefix, ([guid]::NewGuid().ToString('N')))
     $security = New-ProtectedInstallerSecurity -Directory $true
-    [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($path), $security)
-    Set-ProtectedInstallerAcl -Path $path
+    [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($path), $security) | Out-Null
+    try { Set-ProtectedInstallerAcl -Path $path }
+    catch {
+        Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+        throw
+    }
     return $path
 }
 
@@ -222,7 +226,7 @@ $isMoneyPc     = $env:COMPUTERNAME -eq 'MONEY-PC'
 if ($isPowerfulPc) {
     Show-Info -Message "Host '$env:COMPUTERNAME' is a powerful workstation; installing the full (heavy) toolset." -Emoji "💪"
 } else {
-    Show-Info -Message "Host '$env:COMPUTERNAME' is treated as a thin-and-light laptop; skipping heavy tools (VS extensions, Docker containers)." -Emoji "🪶"
+    Show-Info -Message "Host '$env:COMPUTERNAME' is treated as a thin-and-light laptop; skipping heavy tools (VS extensions, WSLc containers)." -Emoji "🪶"
 }
 
 # Visual Studio extensions are installed later via install-vsix.ps1, which locates a
@@ -661,7 +665,7 @@ Show-Success -Message "Developer tools installed."
 Show-Section -Message "[5/9] Reset Windows TCP" -Emoji "🔄" -Color "Green"
 # Reference: https://blog.darkthread.net/blog/clear-reserved-tcp-port-ranges/
 # Intentionally NOT gated by host tier: WinNAT's dynamic port reservation is driven by Hyper-V
-# networking (used by BOTH Docker Desktop and WSL2). Thin hosts keep WSL2, so this fix still applies.
+# networking used by WSL2. Thin hosts keep WSL2, so this fix still applies.
 net stop winnat
 $stopExitCode = $LASTEXITCODE
 net start winnat
@@ -676,7 +680,7 @@ if ($stopExitCode -eq 0 -and $startExitCode -eq 0) {
 Show-Section -Message "[6/9] Exclude Ports from Windows NAT" -Emoji "🔌" -Color "Green"
 # Reference: https://blog.miniasp.com/post/2019/03/31/Ports-blocked-by-Windows-10-for-unknown-reason
 # (1433 is intentionally NOT excluded here: the SQL Server container below publishes 1433, and an
-#  administered port exclusion would block Docker/HNS from binding it.)
+#  administered port exclusion would block the container runtime from binding it.)
 netsh int ipv4 add excludedportrange protocol=tcp numberofports=1 startport=3000
 netsh int ipv4 add excludedportrange protocol=tcp numberofports=1 startport=3001
 netsh int ipv4 add excludedportrange protocol=tcp numberofports=1 startport=4200
@@ -686,63 +690,334 @@ netsh int ipv4 add excludedportrange protocol=tcp numberofports=1 startport=8080
 netsh int ipv4 add excludedportrange protocol=tcp numberofports=1 startport=8888
 Show-Success -Message "Ports excluded from Windows NAT."
 
-# [7/9] Run basic Docker containers for SQL Server, Redis, and Postgres — powerful hosts only,
-# and only when the docker CLI is present (Docker Desktop is gated to powerful hosts in 03).
-Show-Section -Message "[7/9] Run Basic Docker Containers" -Emoji "🐳" -Color "Green"
-if (-not $isPowerfulPc) {
-    Show-Info -Message "Thin-and-light host; skipping Docker dev containers." -Emoji "🪶"
-} elseif (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
-    Add-StepWarning -Item 'Docker.Containers' -Message "docker CLI not found (Docker Desktop may not be installed); skipping dev containers."
-} else {
-
-# Local-dev credentials ONLY (never reuse outside a dev workstation). Override via env var.
-$devDbPassword = if ($env:CI_DEV_DB_PASSWORD) { $env:CI_DEV_DB_PASSWORD } else { 'P@ssw0rd' }
-
-# Docker Desktop being installed does not mean its daemon is running; start it (best-effort)
-# and poll `docker info` until the engine responds. A cold start can take a few minutes.
-$dockerDesktop = Join-Path $env:ProgramFiles 'Docker\Docker\Docker Desktop.exe'
-if (Test-Path $dockerDesktop) { Start-Process -FilePath $dockerDesktop -ErrorAction SilentlyContinue }
-$dockerReady = $false
-foreach ($i in 1..60) {
-    docker info *> $null
-    if ($LASTEXITCODE -eq 0) { $dockerReady = $true; break }
-    Start-Sleep -Seconds 5
-}
-if (-not $dockerReady) {
-    Add-StepWarning -Item 'Docker.Containers' -Message "Docker daemon not ready after ~5 min; skipping container startup. Start Docker Desktop and re-run this step."
-} else {
-    # Idempotent: reuse an existing container (start if stopped) instead of failing on a
-    # duplicate name. Ports are published on all interfaces; named volumes persist DB state
-    # so re-runs don't lose data.
-    function Start-DevContainer {
-        param([string]$Name, [string[]]$RunArgs)
-        $exists = (docker ps -a --filter "name=^/$Name$" --format '{{.Names}}') -eq $Name
-        if ($exists) {
-            docker start $Name | Out-Null
-            if ($LASTEXITCODE -eq 0) { Show-Success -Message "Container '$Name' already existed; started." }
-            else { Add-StepWarning -Item "Docker.$Name" -Message "Container '$Name' exists but failed to start (exit $LASTEXITCODE)." }
-        } else {
-            docker run @RunArgs | Out-Null
-            if ($LASTEXITCODE -eq 0) { Show-Success -Message "Container '$Name' created." }
-            else { Add-StepWarning -Item "Docker.$Name" -Message "Failed to create container '$Name' (exit $LASTEXITCODE)." }
+function Invoke-WslcProcess {
+    param([string]$Executable, [string[]]$ArgumentList, [int]$TimeoutSeconds = 30)
+    $ErrorActionPreference = 'Stop'
+    $process = $null
+    try {
+        $start = [Diagnostics.ProcessStartInfo]::new()
+        $start.FileName = $Executable
+        $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
+        $start.WorkingDirectory = [Environment]::GetFolderPath('UserProfile')
+        $start.RedirectStandardInput = $true
+        $start.RedirectStandardOutput = $true
+        $start.RedirectStandardError = $true
+        foreach ($argument in $ArgumentList) { $start.ArgumentList.Add($argument) }
+        $process = [Diagnostics.Process]::new()
+        $process.StartInfo = $start
+        if (-not $process.Start()) { throw 'WSLc CLI could not start.' }
+        $process.StandardInput.Close()
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
+            $process.Kill()
+            return [pscustomobject]@{ ExitCode = -1; StdOut = ''; StdErr = 'CLI timeout; backend completion is unknown. Do not blindly retry mutations.' }
         }
+        if (-not $stdout.Wait(5000) -or -not $stderr.Wait(5000)) { throw 'CLI output timed out.' }
+        return [pscustomobject]@{ ExitCode = $process.ExitCode; StdOut = $stdout.Result; StdErr = $stderr.Result }
+    } catch {
+        return [pscustomobject]@{ ExitCode = -1; StdOut = ''; StdErr = 'CLI invocation failed.' }
+    } finally {
+        if ($null -ne $process) { $process.Dispose() }
     }
-
-    Start-DevContainer -Name 'mssql2025' -RunArgs @(
-        '-e', 'ACCEPT_EULA=Y', '-e', "MSSQL_SA_PASSWORD=$devDbPassword",
-        '-p', '1433:1433', '--name', 'mssql2025', '--hostname', 'mssql2025',
-        '-v', 'mssql2025-data:/var/opt/mssql', '-d', '--restart', 'unless-stopped',
-        'mcr.microsoft.com/mssql/server:2025-latest')
-
-    Start-DevContainer -Name 'redis' -RunArgs @(
-        '-p', '6379:6379', '--name', 'redis',
-        '-d', '--restart', 'unless-stopped', 'redis')
-
-    Start-DevContainer -Name 'postgres' -RunArgs @(
-        '-e', "POSTGRES_PASSWORD=$devDbPassword",
-        '-p', '5432:5432', '--name', 'postgres', '--hostname', 'postgres',
-        '-v', 'postgres-data:/var/lib/postgresql/data', '-d', '--restart', 'unless-stopped', 'postgres')
 }
+
+function Test-WslcMicrosoftBinary {
+    param([string]$Path)
+    $ErrorActionPreference = 'Stop'
+    try {
+        $expected = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'WSL\wslc.exe'
+        if ($Path -cne $expected) { return $false }
+        $current = $Path
+        while ($current) {
+            $item = Get-Item -LiteralPath $current -Force -ErrorAction Stop
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
+            $acl = Get-Acl -LiteralPath $current -ErrorAction Stop
+            $trusted = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+            if ($trusted -notcontains $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) { return $false }
+            foreach ($ace in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+                if ($ace.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) { continue }
+                $write = [Security.AccessControl.FileSystemRights]'WriteData,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership'
+                if ($ace.AccessControlType -eq 'Allow' -and ($ace.FileSystemRights -band $write) -and $trusted -notcontains $ace.IdentityReference.Value) { return $false }
+            }
+            if ($current -eq [IO.Path]::GetPathRoot($current)) { break }
+            $current = Split-Path $current -Parent
+        }
+        $signature = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
+        return ($signature.Status -eq 'Valid' -and $signature.SignerCertificate.Subject -match '(^|,\s*)O=Microsoft Corporation(,|$)')
+    } catch { return $false }
+}
+
+function Get-WslcExecutable {
+    param([version]$MinimumVersion = [version]'3.0.5')
+    $ErrorActionPreference = 'Stop'
+    try {
+        $path = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'WSL\wslc.exe'
+        if (-not (Test-WslcMicrosoftBinary -Path $path)) { throw 'A trusted Microsoft WSL installation was not found.' }
+        $result = Invoke-WslcProcess -Executable $path -ArgumentList @('version') -TimeoutSeconds 30
+        $version = $null
+        if ($result.ExitCode -ne 0 -or $result.StdOut.Trim() -notmatch '^wslc (\d+\.\d+\.\d+(?:\.\d+)?)$' -or
+            -not [version]::TryParse($Matches[1], [ref]$version) -or $version -lt $MinimumVersion) {
+            throw "WSL containers requires WSL / wslc $MinimumVersion or newer."
+        }
+        return $path
+    } catch {
+        Add-StepWarning -Item 'WSLc.Prerequisite' -Status 'manual_action_required' -Message $_.Exception.Message
+        return $null
+    }
+}
+
+function Test-WslcProtectedPath {
+    param([string]$Path)
+    $ErrorActionPreference = 'Stop'
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
+        $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+        $trusted = @('S-1-5-32-544', 'S-1-5-18')
+        if (-not $acl.AreAccessRulesProtected -or $trusted -notcontains $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) { return $false }
+        $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+        if ($rules.Count -ne 2) { return $false }
+        foreach ($sid in $trusted) {
+            $rule = @($rules | Where-Object { $_.IdentityReference.Value -eq $sid -and $_.AccessControlType -eq 'Allow' -and $_.FileSystemRights -eq [Security.AccessControl.FileSystemRights]::FullControl })
+            if ($rule.Count -ne 1) { return $false }
+        }
+        return $true
+    } catch { return $false }
+}
+
+function Test-WslcGsudoCopy {
+    param([string]$Directory, [string]$Executable)
+    $ErrorActionPreference = 'Stop'
+    try {
+        if (-not (Test-WslcProtectedPath $Directory) -or -not (Test-WslcProtectedPath $Executable)) { return $false }
+        $signature = Get-AuthenticodeSignature -LiteralPath $Executable -ErrorAction Stop
+        $certificate = $signature.SignerCertificate
+        $info = (Get-Item -LiteralPath $Executable -ErrorAction Stop).VersionInfo
+        $version = $null
+        return ($signature.Status -eq 'Valid' -and $null -ne $certificate -and
+            $certificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -ceq 'Gerardo Grignoli' -and
+            $certificate.Subject -match '(^|,\s*)CN=Gerardo Grignoli(,|$)' -and
+            $certificate.Subject -match '(^|,\s*)O=Gerardo Grignoli(,|$)' -and
+            [version]::TryParse($info.FileVersion, [ref]$version) -and $version -ge [version]'2.6.1')
+    } catch { return $false }
+}
+
+function Remove-WslcProtectedGsudoCopy {
+    param($Copy)
+    $ErrorActionPreference = 'Stop'
+    try {
+        if ($null -eq $Copy -or $Copy -isnot [pscustomobject] -or $Copy.Directory -isnot [string] -or $Copy.Executable -isnot [string]) { return }
+        $root = [Environment]::GetFolderPath('CommonApplicationData')
+        if ((Split-Path $Copy.Directory -Parent) -cne $root -or
+            (Split-Path $Copy.Directory -Leaf) -notmatch '^CiEnvironmentWslc-[a-f0-9]{32}$' -or
+            $Copy.Executable -cne (Join-Path $Copy.Directory 'gsudo.exe')) { throw 'Refusing unexpected staging cleanup path.' }
+        if (Test-Path -LiteralPath $Copy.Executable -ErrorAction Stop) { Remove-Item -LiteralPath $Copy.Executable -Force -ErrorAction Stop }
+        if (Test-Path -LiteralPath $Copy.Directory -ErrorAction Stop) { Remove-Item -LiteralPath $Copy.Directory -Force -ErrorAction Stop }
+        if ((Test-Path -LiteralPath $Copy.Executable -ErrorAction Stop) -or (Test-Path -LiteralPath $Copy.Directory -ErrorAction Stop)) { throw 'Staging still exists.' }
+    } catch { Write-Warning 'Could not remove this invocation''s protected WSLc staging copy.' }
+}
+
+function New-WslcProtectedGsudoCopy {
+    param([string]$SourcePath)
+    $ErrorActionPreference = 'Stop'
+    $copy = $null
+    $accepted = $false
+    try {
+        if ([string]::IsNullOrWhiteSpace($SourcePath) -or $SourcePath.StartsWith('\\') -or -not [IO.Path]::IsPathRooted($SourcePath)) { throw 'No local gsudo source.' }
+        $source = Get-Item -LiteralPath $SourcePath -Force -ErrorAction Stop
+        if ($source.PSIsContainer -or $source.Name -ine 'gsudo.exe' -or ($source.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid gsudo source.' }
+        $parent = Get-Item -LiteralPath $source.DirectoryName -Force -ErrorAction Stop
+        if ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            if ($parent.Name -ine 'Current' -or @($parent.Target).Count -ne 1) { throw 'Unknown gsudo redirect.' }
+            $target = [string]$parent.Target
+            if (-not [IO.Path]::IsPathRooted($target)) { $target = Join-Path $parent.Parent.FullName $target }
+            $SourcePath = Join-Path ([IO.Path]::GetFullPath($target)) 'gsudo.exe'
+        }
+        $SourcePath = [IO.Path]::GetFullPath($SourcePath)
+        if ($SourcePath.StartsWith('\\')) { throw 'UNC source is not allowed.' }
+        $current = $SourcePath
+        while ($current) {
+            if ((Get-Item -LiteralPath $current -Force -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected source redirect.' }
+            if ($current -eq [IO.Path]::GetPathRoot($current)) { break }
+            $current = Split-Path $current -Parent
+        }
+        $programData = [Environment]::GetFolderPath('CommonApplicationData')
+        if ($env:ProgramData -cne $programData -or (Get-Item -LiteralPath $programData -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Untrusted staging root.' }
+        $directory = New-ProtectedInstallerDirectory -Prefix 'CiEnvironmentWslc'
+        $copy = [pscustomobject]@{ Directory = $directory; Executable = (Join-Path $directory 'gsudo.exe') }
+        if ($directory -isnot [string] -or -not (Test-WslcProtectedPath $directory)) { throw 'Unsafe staging directory.' }
+        $file = New-ProtectedInstallerFile -Directory $directory -Name 'gsudo.exe'
+        if ($file -cne $copy.Executable -or -not (Test-WslcProtectedPath $file)) { throw 'Unsafe staging file.' }
+        [IO.File]::WriteAllBytes($file, [IO.File]::ReadAllBytes($SourcePath))
+        if (-not (Test-WslcGsudoCopy -Directory $directory -Executable $file)) { throw 'Protected gsudo publisher, version or ACL verification failed.' }
+        $accepted = $true
+        return $copy
+    } catch {
+        Write-Warning 'No verified protected gsudo copy; WSLc operations skipped.'
+        return $null
+    } finally {
+        if (-not $accepted -and $null -ne $copy) { Remove-WslcProtectedGsudoCopy $copy }
+    }
+}
+
+function Get-WslcIdentity {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    [pscustomobject]@{
+        Sid = $identity.User.Value
+        IsAdministrator = ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    }
+}
+
+function Initialize-WslcContext {
+    $ErrorActionPreference = 'Stop'
+    $script:WslcContext = $null
+    $copy = $null
+    try {
+        $identity = Get-WslcIdentity
+        if ($identity.IsAdministrator) {
+            $source = (Get-Command gsudo.exe -CommandType Application -ErrorAction Stop).Source
+            $copy = New-WslcProtectedGsudoCopy -SourcePath $source
+            if ($null -eq $copy -or $copy -isnot [pscustomobject] -or
+                $copy.Directory -isnot [string] -or $copy.Executable -isnot [string] -or
+                [string]::IsNullOrWhiteSpace($copy.Directory) -or [string]::IsNullOrWhiteSpace($copy.Executable)) { return $false }
+        }
+        $probe = '$i=[Security.Principal.WindowsIdentity]::GetCurrent();[pscustomobject]@{Sid=$i.User.Value;IsAdministrator=([Security.Principal.WindowsPrincipal]::new($i)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)}|ConvertTo-Json -Compress'
+        $exe = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+        $arguments = @('-NoProfile','-NonInteractive','-EncodedCommand',[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($probe)))
+        if ($identity.IsAdministrator) {
+            $arguments = @('--integrity','Medium','--direct','--loglevel','None',$exe) + $arguments
+            $exe = $copy.Executable
+        }
+        $result = Invoke-WslcProcess -Executable $exe -ArgumentList $arguments -TimeoutSeconds 30
+        if ($result.ExitCode -ne 0) { throw 'Identity probe failed.' }
+        $observed = $result.StdOut | ConvertFrom-Json -ErrorAction Stop
+        if ($observed -isnot [pscustomobject] -or $observed.Sid -cne $identity.Sid -or
+            $observed.IsAdministrator -isnot [bool] -or $observed.IsAdministrator) { throw 'Identity probe did not confirm the same standard user.' }
+        $script:WslcContext = [pscustomobject]@{ Copy = $copy }
+        return $true
+    } catch {
+        Write-Warning 'Could not verify the standard-user WSLc context; no runtime operations performed.'
+        return $false
+    } finally {
+        if ($null -eq $script:WslcContext -and $null -ne $copy) { Remove-WslcProtectedGsudoCopy $copy }
+    }
+}
+
+function Invoke-WslcCommand {
+    param([string]$Executable, [string[]]$ArgumentList, [int]$TimeoutSeconds = 30)
+    $ErrorActionPreference = 'Stop'
+    try {
+        if ($null -eq $script:WslcContext) { throw 'No verified standard-user WSLc context.' }
+        if ($null -ne $script:WslcContext.Copy) {
+            $copy = $script:WslcContext.Copy
+            $ArgumentList = @('--integrity','Medium','--direct','--loglevel','None',$Executable) + $ArgumentList
+            $Executable = $copy.Executable
+        }
+        return Invoke-WslcProcess -Executable $Executable -ArgumentList $ArgumentList -TimeoutSeconds $TimeoutSeconds
+    } catch { return [pscustomobject]@{ ExitCode = -1; StdOut = ''; StdErr = 'No verified WSLc context.' } }
+}
+
+function ConvertFrom-WslcContainerList {
+    param([string]$Text)
+    foreach ($line in ($Text -split '\r?\n')) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        $entry = $line | ConvertFrom-Json -ErrorAction Stop
+        if ($entry -isnot [pscustomobject] -or $entry.Names -isnot [string] -or
+            [string]::IsNullOrWhiteSpace($entry.Names) -or [string]::IsNullOrWhiteSpace($entry.ID) -or
+            $entry.Image -isnot [string] -or $entry.State -isnot [string]) { throw 'Malformed WSLc container list.' }
+        $entry
+    }
+}
+
+function Start-WslDevContainer {
+    param([string]$Executable, [string]$Name, [string[]]$RunArgs)
+    $ErrorActionPreference = 'Stop'
+    try {
+        $list = Invoke-WslcCommand -Executable $Executable -ArgumentList @('container','list','--all','--format','json','--no-trunc') -TimeoutSeconds 30
+        if ($list.ExitCode -ne 0) { throw "Container list failed (exit $($list.ExitCode))." }
+        $containers = @(ConvertFrom-WslcContainerList -Text $list.StdOut)
+        $existing = @($containers | Where-Object { $_.Names -ceq $Name })
+        if ($existing.Count -gt 1) { throw 'Ambiguous container name.' }
+        if ($existing.Count -eq 0) {
+            $result = Invoke-WslcCommand -Executable $Executable -ArgumentList (@('container','run') + $RunArgs) -TimeoutSeconds 900
+            if ($result.ExitCode -ne 0) { throw "Create failed (exit $($result.ExitCode)); backend completion may be unknown. Inspect '$Name' before retrying." }
+            Show-Success -Message "WSLc container '$Name' created."
+            return
+        }
+        $inspect = Invoke-WslcCommand -Executable $Executable -ArgumentList @('container','inspect','--format','json',$existing[0].ID) -TimeoutSeconds 30
+        if ($inspect.ExitCode -ne 0) { throw 'Container inspect failed.' }
+        $documents = @($inspect.StdOut | ConvertFrom-Json -ErrorAction Stop)
+        if ($documents.Count -ne 1) { throw 'Unexpected inspect response.' }
+        $document = $documents[0]
+        $port = $RunArgs[[array]::IndexOf($RunArgs, '-p') + 1] -split ':'
+        $bindings = @($document.Ports.PSObject.Properties | Where-Object { $null -ne $_.Value -and @($_.Value).Count -gt 0 })
+        $binding = @($document.Ports.("$($port[2])/tcp"))
+        $volumeIndex = [array]::IndexOf($RunArgs, '-v')
+        $volumeOk = $true
+        if ($volumeIndex -ge 0) {
+            $volume = $RunArgs[$volumeIndex + 1] -split ':'
+            $mounts = @($document.Mounts | Where-Object { $_.Destination -ceq $volume[1] })
+            $volumeOk = @($document.Mounts).Count -eq 1 -and $mounts.Count -eq 1 -and $mounts[0].Type -ceq 'volume' -and $mounts[0].Name -ceq $volume[0] -and $mounts[0].ReadWrite -eq $true
+        }
+        if ($document.Id -cne $existing[0].ID -or $document.Name.TrimStart('/') -cne $Name -or
+            $document.Config.Image -cne $RunArgs[-1] -or $document.HostConfig.RestartPolicy.Name -cne 'always' -or
+            $bindings.Count -ne 1 -or $binding.Count -ne 1 -or $binding[0].HostIp -cne '0.0.0.0' -or
+            $binding[0].HostPort -cne $port[1] -or -not $volumeOk) { throw 'Existing container settings differ; manual review required (no data changed).' }
+        if ($document.State.Status -cne $existing[0].State -or $document.State.Running -isnot [bool]) { throw 'Container state is uncertain.' }
+        if ($document.State.Status -ceq 'running' -and $document.State.Running) {
+            Show-Info -Message "WSLc container '$Name' already running; unchanged."
+        } elseif ($document.State.Status -cin @('created','exited','stopped') -and -not $document.State.Running) {
+            $result = Invoke-WslcCommand -Executable $Executable -ArgumentList @('container','start',$existing[0].ID) -TimeoutSeconds 30
+            if ($result.ExitCode -ne 0) { throw "Start failed (exit $($result.ExitCode)); inspect '$Name' before retrying." }
+            Show-Success -Message "WSLc container '$Name' started."
+        } else { throw 'Unknown container state; no action taken.' }
+    } catch {
+        Add-StepWarning -Item "WSLc.$Name" -Status 'manual_action_required' -Message "WSLc '$Name': $($_.Exception.Message)"
+    }
+}
+
+function Install-WslDevContainers {
+    param([string]$Executable)
+    $ErrorActionPreference = 'Stop'
+    $script:WslcContext = $null
+    try {
+        if ($env:COMPUTERNAME -notin @('MONEY-PC','MONEY-SLS2')) {
+            Show-Info -Message 'Thin-and-light host; skipping WSLc dev containers.' -Emoji '🪶'
+            return
+        }
+        if ([string]::IsNullOrWhiteSpace($Executable)) { return }
+        if (-not (Initialize-WslcContext)) { throw 'Standard-user bridge unavailable; no admin-session fallback.' }
+        $ready = Invoke-WslcCommand -Executable $Executable -ArgumentList @('container','list','--all','--format','json','--no-trunc') -TimeoutSeconds 300
+        if ($ready.ExitCode -ne 0) { throw 'WSLc session readiness failed; skipping dev containers.' }
+        @(ConvertFrom-WslcContainerList -Text $ready.StdOut) | Out-Null
+        # Local development only; never print password-bearing argv or inspect Env.
+        $password = if ($env:CI_DEV_DB_PASSWORD) { $env:CI_DEV_DB_PASSWORD } else { 'P@ssw0rd' }
+        Start-WslDevContainer -Executable $Executable -Name 'mssql2025' -RunArgs @(
+            '-e','ACCEPT_EULA=Y','-e',"MSSQL_SA_PASSWORD=$password",
+            '-p','0.0.0.0:1433:1433','--name','mssql2025','--hostname','mssql2025',
+            '-v','mssql2025-data:/var/opt/mssql','-d','--restart','always','mcr.microsoft.com/mssql/server:2025-latest')
+        Start-WslDevContainer -Executable $Executable -Name 'redis' -RunArgs @(
+            '-p','0.0.0.0:6379:6379','--name','redis','-d','--restart','always','docker.io/library/redis:latest')
+        Start-WslDevContainer -Executable $Executable -Name 'postgres' -RunArgs @(
+            '-e',"POSTGRES_PASSWORD=$password",'-p','0.0.0.0:5432:5432','--name','postgres','--hostname','postgres',
+            '-v','postgres-data:/var/lib/postgresql','-d','--restart','always','docker.io/library/postgres:latest')
+    } catch {
+        Add-StepWarning -Item 'WSLc.Containers' -Status 'manual_action_required' -Message $_.Exception.Message
+    } finally {
+        if ($null -ne $script:WslcContext) { Remove-WslcProtectedGsudoCopy $script:WslcContext.Copy }
+        $script:WslcContext = $null
+    }
+}
+
+# [7/9] Native WSL containers; no Desktop daemon or administrator-session DBs.
+Show-Section -Message "[7/9] Run Basic WSL Containers" -Emoji "🐧" -Color "Green"
+if ($isPowerfulPc) {
+    $wslcExecutable = Get-WslcExecutable
+    Install-WslDevContainers -Executable $wslcExecutable
+} else {
+    Show-Info -Message "Thin-and-light host; skipping WSLc dev containers." -Emoji "🪶"
 }
 
 function Test-OfficeTraditionalChineseLanguagePack {
@@ -1031,10 +1306,6 @@ function Set-ServiceManual {
 Disable-StartupApp -Label 'Claude'           -RunName 'Claude' -ExpectExe 'claude.exe'
 Disable-StartupApp -Label 'Edge auto-launch' -RunPattern '^MicrosoftEdgeAutoLaunch_[0-9A-Fa-f]+$' -ExpectExe 'msedge.exe' -ExpectPathLike '*\Microsoft\Edge\Application\*'
 Disable-StartupApp -Label 'LINE'             -RunName 'Line' -ExpectExe 'LineLauncher.exe' -ExpectPathLike '*\LINE\bin\*'
-# Powerful workstations only (Docker Desktop is installed there):
-if ($isPowerfulPc) {
-    Disable-StartupApp -Label 'Docker Desktop' -RunName 'Docker Desktop' -ExpectExe 'Docker Desktop.exe'
-}
 # Thin-and-light laptops only:
 if (-not $isPowerfulPc) {
     Disable-StartupApp -Label 'ShareX'                    -StartupFolderName 'ShareX.lnk' -ExpectExe 'ShareX.exe'
