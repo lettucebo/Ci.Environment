@@ -27,7 +27,11 @@ foreach ($name in @(
         'Set-ProtectedInstallerAcl',
         'Get-WingetExecutable',
         'Wait-WingetReady',
+        'Invoke-ProcessWithTimeout',
+        'Invoke-WingetListWithTimeout',
+        'Invoke-WingetVerificationWithTimeout',
         'Test-WingetPackagePresent',
+        'Wait-WingetPackagePresent',
         'Install-WingetPackage',
         'Test-ChocoPackagePresent',
         'Install-ChocoPackage'
@@ -65,6 +69,17 @@ function Start-Sleep {
 function Get-InstallerLogPath {
     param([Parameter(Mandatory)][string]$Name)
     return Join-Path $script:TestRoot "$Name.log"
+}
+
+function Invoke-WingetListWithTimeout {
+    param(
+        [Parameter(Mandatory)][string]$WingetPath,
+        [Parameter(Mandatory)][string]$Id,
+        [Parameter(Mandatory)][int]$TimeoutMilliseconds
+    )
+    return Invoke-NativeCommandWithExitCode -Command {
+        & $WingetPath list --id $Id --exact --accept-source-agreements --disable-interactivity 2>&1
+    }
 }
 
 function Wait-MsiIdle {
@@ -165,14 +180,11 @@ function Test-ReadinessUsesSecondProbePathWithoutEarlyRetry {
     try {
         $ErrorActionPreference = 'Stop'
         $resolved = Wait-WingetReady
-        $script:VerifyPreference = $null
         $verified = Test-WingetPackagePresent -WingetPath $second -Id 'Fixture.Package' -Verify {
-            $script:VerifyPreference = $PSNativeCommandUseErrorActionPreference
-            $true
+            $PSNativeCommandUseErrorActionPreference -eq $true
         }
 
         Assert $verified 'the custom verification script must still execute'
-        Assert ($script:VerifyPreference -eq $true) 'custom verification must inherit the caller native-command preference'
         Assert ($global:PSNativeCommandUseErrorActionPreference -eq $true) 'AllScope native-command preference must be restored after readiness probes'
     } finally {
         $ErrorActionPreference = $oldErrorAction
@@ -209,7 +221,6 @@ function Test-OuterExitCodeShadowDoesNotBreakInstall {
     foreach ($name in @(
             'Set-ProtectedInstallerAcl',
             'Wait-WingetReady',
-            'Test-WingetPackagePresent',
             'Install-WingetPackage',
             'Test-ChocoPackagePresent',
             'Install-ChocoPackage'
@@ -221,6 +232,13 @@ function Test-OuterExitCodeShadowDoesNotBreakInstall {
         Assert ($text.Contains('Invoke-NativeCommandWithExitCode')) "$name must route native calls through the restoring wrapper"
         Assert (-not $text.Contains('$PSNativeCommandUseErrorActionPreference = $false')) "$name must not suppress native preferences outside its actual native calls"
     }
+    $presenceDefinition = @($ast.EndBlock.Statements | Where-Object {
+        $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and
+        $_.Name -eq 'Test-WingetPackagePresent'
+    })
+    Assert ($presenceDefinition[0].Extent.Text.Contains('Invoke-WingetListWithTimeout')) (
+        'Test-WingetPackagePresent must route list queries through the bounded process helper'
+    )
 
     $statePath = Join-Path $script:TestRoot 'fixture-installed.state'
     $fixture = New-WingetFixture -Name 'winget-install-success.cmd' -Lines @(
@@ -313,7 +331,42 @@ function Test-InstallFailureAndRetryStateAreReportedAccurately {
 
     $finalMessage = $script:StepWarnings[-1].message
     Assert ($finalMessage -match 'Windows Installer remained busy for five minutes') 'the second-attempt MSI timeout must be preserved'
-    Assert ($finalMessage -notmatch '1603') 'the first-attempt 1603 must not mask a later MSI timeout'
+    Assert ($finalMessage -match '1603') 'the first-attempt 1603 must remain in the final diagnostic'
+    Assert ($finalMessage -match 'winget-Fixture.Failure-attempt-1') 'the first-attempt log path must remain in the final diagnostic'
+}
+
+function Test-CustomVerificationHonorsDeadline {
+    Reset-TestState
+        $marker = Join-Path $script:TestRoot 'verify-started.marker'
+        $oldMarker = $env:WINGET_VERIFY_MARKER
+        try {
+            for ($attempt = 1; $attempt -le 5; $attempt++) {
+                $env:WINGET_VERIFY_MARKER = "$marker-$attempt"
+                $stopwatch = [Diagnostics.Stopwatch]::StartNew()
+                $present = Test-WingetPackagePresent -WingetPath 'unused' -Id 'Fixture.Package' `
+                    -TimeoutMilliseconds 500 -Verify {
+                        [IO.File]::WriteAllText($env:WINGET_VERIFY_MARKER, 'started')
+                        [Threading.Thread]::Sleep(4500)
+                        $true
+                    }
+                $stopwatch.Stop()
+
+                Assert (-not $present) 'a custom verification result that returns after its deadline must not count as installed'
+                Assert (Test-Path -LiteralPath "$marker-$attempt" -PathType Leaf) 'the long-running verification must have started before timing out'
+                Assert ($stopwatch.ElapsedMilliseconds -lt 3000) 'a timed-out custom verification must return before its long-running script finishes'
+            }
+
+            $fastStopwatch = [Diagnostics.Stopwatch]::StartNew()
+            $fast = Test-WingetPackagePresent -WingetPath 'unused' -Id 'Fixture.Fast' `
+                -TimeoutMilliseconds 3000 -Verify {
+                    $true
+                }
+            $fastStopwatch.Stop()
+            Assert $fast 'a fast verification must still run after repeated timed-out child processes'
+            Assert ($fastStopwatch.ElapsedMilliseconds -lt 3000) 'fast verification must not wait behind stale verification work'
+        } finally {
+            $env:WINGET_VERIFY_MARKER = $oldMarker
+        }
 }
 
 function Test-ChocoVersionCompletesBeforeList {
@@ -358,6 +411,7 @@ $tests = @(
     [pscustomobject]@{ Name = 'second readiness probe under native strict mode'; Action = ${function:Test-ReadinessUsesSecondProbePathWithoutEarlyRetry} },
     [pscustomobject]@{ Name = 'outer LASTEXITCODE shadowing'; Action = ${function:Test-OuterExitCodeShadowDoesNotBreakInstall} },
     [pscustomobject]@{ Name = 'install failure and retry diagnostics'; Action = ${function:Test-InstallFailureAndRetryStateAreReportedAccurately} },
+    [pscustomobject]@{ Name = 'custom verification deadline'; Action = ${function:Test-CustomVerificationHonorsDeadline} },
     [pscustomobject]@{ Name = 'Chocolatey version command completion'; Action = ${function:Test-ChocoVersionCompletesBeforeList} }
 )
 
