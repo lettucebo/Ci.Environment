@@ -137,6 +137,23 @@ function New-ProtectedInstallerSecurity {
     return $acl
 }
 
+function Invoke-NativeCommandWithExitCode {
+    param([Parameter(Mandatory)][scriptblock]$Command)
+    # Limit preference suppression to the native call and restore AllScope values for iex callers.
+    $previousNativeErrorPreference = $PSNativeCommandUseErrorActionPreference
+    try {
+        Set-Variable -Name PSNativeCommandUseErrorActionPreference -Scope Local -Value $false
+        $output = @(& $Command)
+        return [pscustomobject]@{
+            Output   = $output
+            ExitCode = $global:LASTEXITCODE
+        }
+    } finally {
+        Set-Variable -Name PSNativeCommandUseErrorActionPreference -Scope Local `
+            -Value $previousNativeErrorPreference
+    }
+}
+
 function Set-ProtectedInstallerAcl {
     param([Parameter(Mandatory)][string]$Path)
     $adminsSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
@@ -145,8 +162,10 @@ function Set-ProtectedInstallerAcl {
     $acl = New-ProtectedInstallerSecurity -Directory ([bool]$item.PSIsContainer)
     Set-Acl -LiteralPath $Path -AclObject $acl -ErrorAction Stop
     $level = if ($item.PSIsContainer) { '(OI)(CI)H' } else { 'H' }
-    & icacls.exe $Path /setintegritylevel $level /q | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "Could not set High integrity on installer path: $Path" }
+    $icacls = Invoke-NativeCommandWithExitCode -Command {
+        & icacls.exe $Path /setintegritylevel $level /q | Out-Null
+    }
+    if ($icacls.ExitCode -ne 0) { throw "Could not set High integrity on installer path: $Path" }
 
     $verified = Get-Acl -LiteralPath $Path
     if ($verified.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $adminsSid.Value -or
@@ -392,19 +411,23 @@ function Wait-WingetReady {
     for ($attempt = 1; $attempt -le 6; $attempt++) {
         try {
             $firstPath = Get-WingetExecutable
-            $firstVersion = (& $firstPath --version 2>$null | Select-Object -First 1)
-            $firstCode = $LASTEXITCODE
+            $first = Invoke-NativeCommandWithExitCode -Command { & $firstPath --version 2>$null }
+            $firstVersion = $first.Output | Where-Object {
+                -not [string]::IsNullOrWhiteSpace([string]$_)
+            } | Select-Object -First 1
             Start-Sleep -Seconds 2
             $secondPath = Get-WingetExecutable
-            $secondVersion = (& $secondPath --version 2>$null | Select-Object -First 1)
-            $secondCode = $LASTEXITCODE
+            $second = Invoke-NativeCommandWithExitCode -Command { & $secondPath --version 2>$null }
+            $secondVersion = $second.Output | Where-Object {
+                -not [string]::IsNullOrWhiteSpace([string]$_)
+            } | Select-Object -First 1
             # App Installer may finish an update between checks. Use the newly resolved physical
             # executable when it runs successfully instead of requiring the old path/version to match.
-            if ($secondCode -eq 0 -and (Test-Path -LiteralPath $secondPath) -and
+            if ($second.ExitCode -eq 0 -and (Test-Path -LiteralPath $secondPath) -and
                 -not [string]::IsNullOrWhiteSpace([string]$secondVersion)) {
                 return $secondPath
             }
-            $lastError = "WinGet readiness check failed (first: exit $firstCode, version '$firstVersion', path '$firstPath'; second: exit $secondCode, version '$secondVersion', path '$secondPath')."
+            $lastError = "WinGet readiness check failed (first: exit $($first.ExitCode), version '$firstVersion', path '$firstPath'; second: exit $($second.ExitCode), version '$secondVersion', path '$secondPath')."
         } catch {
             $lastError = $_.Exception.Message
         }
@@ -461,9 +484,10 @@ function Test-WingetPackagePresent {
             if ([string]::IsNullOrWhiteSpace($WingetPath) -or -not (Test-Path -LiteralPath $WingetPath)) {
                 $WingetPath = Get-WingetExecutable
             }
-            $listOutput = & $WingetPath list --id $Id --exact --accept-source-agreements --disable-interactivity 2>&1
-            $listCode = $LASTEXITCODE
-            return $listCode -eq 0 -and (($listOutput -join "`n") -match [regex]::Escape($Id))
+            $list = Invoke-NativeCommandWithExitCode -Command {
+                & $WingetPath list --id $Id --exact --accept-source-agreements --disable-interactivity 2>&1
+            }
+            return $list.ExitCode -eq 0 -and (($list.Output -join "`n") -match [regex]::Escape($Id))
         } catch {
             $WingetPath = $null
             if ($attempt -lt 2) { Start-Sleep -Seconds 2 }
@@ -508,10 +532,13 @@ function Install-WingetPackage {
     if ($Custom)  { $wingetArgs += @("--custom", $Custom) }
 
     $successEquivalentCodes = @(0, -1978335189, -1978335153, -1978335135, 1641, 3010)
-    $lastExitCode = $null
+    $wingetExitCode = $null
     $lastLogPath = $null
     $lastErrorMessage = $null
     for ($attempt = 1; $attempt -le 2; $attempt++) {
+        $wingetExitCode = $null
+        $lastLogPath = $null
+        $lastErrorMessage = $null
         if (-not (Wait-MsiIdle)) {
             $lastErrorMessage = 'Windows Installer remained busy for five minutes.'
             break
@@ -520,10 +547,12 @@ function Install-WingetPackage {
         try {
             $wingetPath = Wait-WingetReady
             $lastLogPath = Get-InstallerLogPath -Name "winget-$Id-attempt-$attempt"
-            & $wingetPath @wingetArgs *> $lastLogPath
-            $lastExitCode = $LASTEXITCODE
+            $install = Invoke-NativeCommandWithExitCode -Command {
+                & $wingetPath @wingetArgs *> $lastLogPath
+            }
+            $wingetExitCode = $install.ExitCode
         } catch {
-            $lastExitCode = $null
+            $wingetExitCode = $null
             $lastErrorMessage = $_.Exception.Message
         }
 
@@ -533,16 +562,16 @@ function Install-WingetPackage {
         }
 
         if ($attempt -lt 2) {
-            $codeText = if ($null -eq $lastExitCode) { $lastErrorMessage } else { "exit $lastExitCode" }
+            $codeText = if ($null -eq $wingetExitCode) { $lastErrorMessage } else { "exit $wingetExitCode" }
             Show-Warning -Message "$Id was not verified after WinGet $codeText; retrying once after a short delay. Log: $lastLogPath"
             Start-Sleep -Seconds 10
         }
     }
 
-    $classification = if ($null -ne $lastExitCode -and $successEquivalentCodes -contains $lastExitCode) {
-        "WinGet returned success-equivalent code $lastExitCode, but presence verification failed"
-    } elseif ($null -ne $lastExitCode) {
-        "WinGet exited $lastExitCode and presence verification failed"
+    $classification = if ($null -ne $wingetExitCode -and $successEquivalentCodes -contains $wingetExitCode) {
+        "WinGet returned success-equivalent code $wingetExitCode, but presence verification failed"
+    } elseif ($null -ne $wingetExitCode) {
+        "WinGet exited $wingetExitCode and presence verification failed"
     } else {
         "WinGet failed ($lastErrorMessage) and presence verification failed"
     }
@@ -552,15 +581,21 @@ function Install-WingetPackage {
 
 function Test-ChocoPackagePresent {
     param([Parameter(Mandatory)][string]$Id)
-    $versionText = (& choco --version 2>$null | Select-Object -First 1)
+    $version = Invoke-NativeCommandWithExitCode -Command { & choco --version 2>$null }
+    $versionText = $version.Output | Where-Object {
+        -not [string]::IsNullOrWhiteSpace([string]$_)
+    } | Select-Object -First 1
+    if ($version.ExitCode -ne 0) {
+        throw "Could not determine the installed Chocolatey version (exit $($version.ExitCode))."
+    }
     $majorVersion = 0
     if (-not [int]::TryParse(([string]$versionText -split '\.')[0], [ref]$majorVersion)) {
         throw "Could not determine the installed Chocolatey version from '$versionText'."
     }
     $arguments = @('list', $Id, '--exact', '--limit-output')
     if ($majorVersion -lt 2) { $arguments += '--local-only' }
-    $output = & choco @arguments 2>&1
-    return $LASTEXITCODE -eq 0 -and (($output -join "`n") -match "(?im)^$([regex]::Escape($Id))\|")
+    $list = Invoke-NativeCommandWithExitCode -Command { & choco @arguments 2>&1 }
+    return $list.ExitCode -eq 0 -and (($list.Output -join "`n") -match "(?im)^$([regex]::Escape($Id))\|")
 }
 
 # Install a package via Chocolatey with the same continue-on-failure + progress + aggregation
@@ -587,8 +622,8 @@ function Install-ChocoPackage {
     $chocoArgs = @("install", $Id, "-y", "--no-progress", "--limit-output") + $ExtraArgs
     $logPath = Get-InstallerLogPath -Name "choco-$Id"
     try {
-        & choco @chocoArgs *> $logPath
-        $exitCode = $LASTEXITCODE
+        $install = Invoke-NativeCommandWithExitCode -Command { & choco @chocoArgs *> $logPath }
+        $exitCode = $install.ExitCode
         if (@(0, 1641, 3010) -contains $exitCode -and (Test-ChocoPackagePresent -Id $Id)) {
             Show-Success -Message "$Id is installed and verified."
         } else {
