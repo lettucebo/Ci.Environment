@@ -52,7 +52,7 @@ if($PSversionTable.PsVersion.Major -lt 7){
     exit 1
 } else { Show-Success -Message "PowerShell version is $($PSversionTable.PsVersion.Major)." }
 
-# Install NuGet Provider and set PSGallery as trusted
+# Install NuGet Provider and verify azure-powershell repository is trusted
 Show-Section -Message "Install NuGet Provider" -Emoji "📦" -Color "Green"
 try {
     Install-PackageProvider -Name NuGet -Force -ErrorAction Stop
@@ -61,17 +61,24 @@ try {
     Show-Warning -Message "NuGet Provider installation skipped (PowerShell 7 uses a different package management system)."
 }
 try {
-    Set-PSRepository -Name PSGallery -InstallationPolicy Trusted -ErrorAction Stop
-    Show-Success -Message "PSGallery set as trusted."
+    $repositoriesPath = Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\PowerShell\PowerShellGet\PSRepositories.xml'
+    if (-not (Test-Path -LiteralPath $repositoriesPath -PathType Leaf)) {
+        throw "PowerShellGet repository configuration not found at '$repositoriesPath'."
+    }
+    $repository = Get-PSRepository -Name 'azure-powershell' -ErrorAction Stop
+    if ($repository.InstallationPolicy -ne 'Trusted') {
+        throw "Verification returned '$($repository.InstallationPolicy)'."
+    }
+    Show-Success -Message "azure-powershell is trusted."
 } catch {
-    Show-Error -Message "Failed to configure PSGallery: $($_.Exception.Message)"
+    Show-Error -Message "Failed to verify azure-powershell: $($_.Exception.Message)"
     exit 1
 }
 
 # Install PSWindowsUpdate module
 Show-Section -Message "Install PSWindowsUpdate" -Emoji "⬇️" -Color "Green"
 try {
-    Install-Module -Name PSWindowsUpdate -Force -ErrorAction Stop
+    Install-Module -Name PSWindowsUpdate -Repository 'azure-powershell' -Force -ErrorAction Stop
     Import-Module PSWindowsUpdate -ErrorAction Stop
     Show-Success -Message "PSWindowsUpdate module installed."
 } catch {

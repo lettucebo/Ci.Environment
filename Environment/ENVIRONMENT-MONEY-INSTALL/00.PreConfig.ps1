@@ -217,15 +217,20 @@ if (Test-Path $pwshPath) {
     exit 1
 }
 
-# Set PSGallery as a trusted repository
-Show-Section -Message "Set PSGallery as Trusted" -Emoji "🗂" -Color "Green"
+# Verify azure-powershell repository is trusted
+Show-Section -Message "Verify azure-powershell Repository" -Emoji "🗂" -Color "Green"
 try {
-    Set-PSRepository -Name PSGallery -InstallationPolicy Trusted -ErrorAction Stop
-    $psGallery = Get-PSRepository -Name PSGallery -ErrorAction Stop
-    if ($psGallery.InstallationPolicy -ne 'Trusted') { throw "Verification returned '$($psGallery.InstallationPolicy)'." }
-    Show-Success -Message "PSGallery set as trusted."
+    $repositoriesPath = Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\PowerShell\PowerShellGet\PSRepositories.xml'
+    if (-not (Test-Path -LiteralPath $repositoriesPath -PathType Leaf)) {
+        throw "PowerShellGet repository configuration not found at '$repositoriesPath'."
+    }
+    $repository = Get-PSRepository -Name 'azure-powershell' -ErrorAction Stop
+    if ($repository.InstallationPolicy -ne 'Trusted') {
+        throw "Verification returned '$($repository.InstallationPolicy)'."
+    }
+    Show-Success -Message "azure-powershell is trusted."
 } catch {
-    Show-Error -Message "PSGallery could not be configured for the next Windows Update step: $($_.Exception.Message)"
+    Show-Error -Message "azure-powershell could not be verified for the next Windows Update step: $($_.Exception.Message)"
     exit 1
 }
 

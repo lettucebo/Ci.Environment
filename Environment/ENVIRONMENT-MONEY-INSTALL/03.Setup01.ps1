@@ -1024,14 +1024,8 @@ Show-Info -Message "Install Nuget Provider" -Emoji "📦"
 Install-PackageProvider -Name NuGet -Force
 Show-Success -Message "Nuget Provider installed."
 
-# Set PSGallery as trusted
-Show-Section -Message "Set PSGallery as Trusted" -Emoji "🗂️" -Color "Green"
-Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
-Show-Success -Message "PSGallery set as trusted."
-
 # Install Azure PowerShell
 Show-Section -Message "Install Azure PowerShell" -Emoji "☁️" -Color "Green"
-Set-PSRepository -Name 'PSGallery' -InstallationPolicy Trusted
 if ($PSVersionTable.PSEdition -eq 'Desktop' -and (Get-Module -Name AzureRM -ListAvailable)) {
     # Do nothing
 } else {
