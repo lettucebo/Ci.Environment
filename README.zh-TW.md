@@ -42,7 +42,7 @@
 
 ### 生產力與 AI
 - 1Password
-- Claude
+- Claude（桌面版與 Claude Code CLI）
 - GitHub Copilot
 - PowerToys
 - Microsoft Teams

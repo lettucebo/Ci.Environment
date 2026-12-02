@@ -42,7 +42,7 @@ Automated Windows development environment setup scripts using PowerShell, [WinGe
 
 ### Productivity & AI
 - 1Password
-- Claude
+- Claude (Desktop & Claude Code CLI)
 - GitHub Copilot
 - PowerToys
 - Microsoft Teams

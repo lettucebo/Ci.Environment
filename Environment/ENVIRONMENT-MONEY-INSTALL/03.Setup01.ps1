@@ -1864,7 +1864,104 @@ if ($LASTEXITCODE -ne 0) {
 if (Get-WslcExecutable) { Show-Success -Message 'WSL containers prerequisite verified (3.0.5+).' }
 
 # Claude Code
-irm https://claude.ai/install.ps1 | iex
+Show-Section -Message "Install Claude Code" -Emoji "🤖" -Color "Green"
+$claudeBinDir = Join-Path $env:USERPROFILE '.local\bin'
+$claudeExe = Join-Path $claudeBinDir 'claude.exe'
+$claudeAlreadyPresent = [bool](Get-Command claude -CommandType Application -ErrorAction SilentlyContinue) -or
+                        (Test-Path -LiteralPath $claudeExe -PathType Leaf)
+$claudeFailed = $false
+
+if (-not $claudeAlreadyPresent) {
+    $pwshExe = Join-Path $PSHOME 'pwsh.exe'
+    if (-not (Test-Path -LiteralPath $pwshExe)) {
+        Add-StepWarning -Item 'ClaudeCode' -Message "pwsh.exe was not found at $pwshExe; Claude Code was not installed."
+        $claudeFailed = $true
+    } else {
+        Show-Info -Message "Installing Claude Code from https://claude.ai/install.ps1 ..." -Emoji "⏳"
+        try {
+            & $pwshExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command `
+                "`$ErrorActionPreference = 'Stop'; irm 'https://claude.ai/install.ps1' | iex"
+            if ($LASTEXITCODE -ne 0) {
+                Add-StepWarning -Item 'ClaudeCode' -Message "Claude Code installer exited $LASTEXITCODE."
+                $claudeFailed = $true
+            }
+        } catch {
+            Add-StepWarning -Item 'ClaudeCode' -Message "Failed to run the Claude Code installer: $($_.Exception.Message)"
+            $claudeFailed = $true
+        }
+    }
+} else {
+    Show-Info -Message "Claude Code is already installed; skipping the installer." -Emoji "⏭️"
+}
+
+if (Test-Path -LiteralPath $claudeExe -PathType Leaf) {
+    try {
+        $envKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+        if (-not $envKey) {
+            $envKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+        }
+        try {
+            $hasPathValue = @($envKey.GetValueNames()) -contains 'Path'
+            $pathKind = if ($hasPathValue) {
+                $envKey.GetValueKind('Path')
+            } else {
+                [Microsoft.Win32.RegistryValueKind]::ExpandString
+            }
+            if ($pathKind -notin @(
+                    [Microsoft.Win32.RegistryValueKind]::String,
+                    [Microsoft.Win32.RegistryValueKind]::ExpandString
+                )) {
+                throw "Unsupported HKCU\Environment\Path registry value kind: $pathKind"
+            }
+
+            $isExpandString = $pathKind -eq [Microsoft.Win32.RegistryValueKind]::ExpandString
+            $rawUserPath = if ($hasPathValue) {
+                [string]$envKey.GetValue(
+                    'Path', '',
+                    [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            } else {
+                ''
+            }
+            $pathEntries = @($rawUserPath -split ';' |
+                Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+            $targetDir = $claudeBinDir.TrimEnd('\')
+            $hasClaudeBin = $false
+            foreach ($entry in $pathEntries) {
+                $candidate = if ($isExpandString) {
+                    [Environment]::ExpandEnvironmentVariables($entry)
+                } else {
+                    $entry
+                }
+                if ($candidate.TrimEnd('\') -ieq $targetDir) {
+                    $hasClaudeBin = $true
+                    break
+                }
+            }
+            if (-not $hasClaudeBin) {
+                $newEntry = if ($isExpandString) {
+                    '%USERPROFILE%\.local\bin'
+                } else {
+                    $claudeBinDir
+                }
+                $updatedPath = (@($pathEntries) + $newEntry) -join ';'
+                $envKey.SetValue('Path', $updatedPath, $pathKind)
+                Show-Info -Message "Added $newEntry to User PATH." -Emoji "🛤️"
+            }
+        } finally {
+            $envKey.Close()
+        }
+    } catch {
+        Add-StepWarning -Item 'ClaudeCode.Path' -Message "Failed to add $claudeBinDir to User PATH: $($_.Exception.Message)"
+        $claudeFailed = $true
+    }
+
+    $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' +
+                [Environment]::GetEnvironmentVariable('Path', 'User')
+}
+
+if (-not $claudeFailed) {
+    Show-Success -Message "Claude Code ready."
+}
 
 # Enable Telnet Client
 Show-Section -Message "Enable Windows Optional Features" -Emoji "🪟" -Color "Green"
