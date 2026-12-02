@@ -825,7 +825,6 @@ Install-WingetPackage -Id "Microsoft.PowerToys" -Verify {
     (Test-Path (Join-Path $env:ProgramFiles 'PowerToys\PowerToys.exe')) -or
     (Test-InstalledApplication -DisplayNamePattern 'PowerToys*')
 }
-Install-WingetPackage -Id "Mobatek.MobaXterm"
 Install-WingetPackage -Id "ShiningLight.OpenSSL.Light"
 Install-WingetPackage -Id "AutoHotkey.AutoHotkey"
 Install-WingetPackage -Id "gerardog.gsudo"
@@ -843,7 +842,6 @@ Install-WingetPackage -Id "GoLang.Go"
 # Remote Desktop Manager (replaces the retired RDCMan)
 Install-WingetPackage -Id "Devolutions.RemoteDesktopManager"
 
-Install-WingetPackage -Id "FilesCommunity.Files"
 
 # --- .NET SDKs (winget source) ---
 # Thin-and-light hosts get the supported set (8 LTS + 10 LTS); powerful hosts also get the
@@ -865,7 +863,7 @@ if ($isPowerfulPc) {
 # GitHub Copilot CLI (standalone; replaces the retired `gh extension install github/gh-copilot`, deprecated 2025-10-25)
 Install-WingetPackage -Id "GitHub.Copilot"
 # Intelligent Terminal
-Install-WingetPackage -Id "Microsoft.WindowsTerminal"
+Install-WingetPackage -Id "Microsoft.IntelligentTerminal"
 # Coreutils for Windows
 Install-WingetPackage -Id "Microsoft.Coreutils"
 # Bing Wallpaper
@@ -874,14 +872,18 @@ Install-WingetPackage -Id "Microsoft.BingWallpaper"
 # --- Microsoft Store apps (msstore source) ---
 # LINE Desktop (the Store manifest supplies a Microsoft-hosted installer and SHA-256; this replaces
 # Chocolatey's stale upstream checksum).
-Install-WingetPackage -Id "XPFCC4CD725961" -Source "msstore" -Verify {
-    (Test-InstalledApplication -DisplayNamePattern 'LINE') -or
-    (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'LINE\bin\LineLauncher.exe'))
+if ($isPowerfulPc) {
+    Install-WingetPackage -Id "XPFCC4CD725961" -Source "msstore" -Verify {
+        (Test-InstalledApplication -DisplayNamePattern 'LINE') -or
+        (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'LINE\bin\LineLauncher.exe'))
+    }
 }
 # Microsoft.Whiteboard
 Install-WingetPackage -Id "9MSPC6MP8FM4" -Source "msstore" -AppxName "Microsoft.Whiteboard"
 # NuGetPackageExplorer
-Install-WingetPackage -Id "9WZDNCRDMDM3" -Source "msstore" -AppxName "50582LuanNguyen.NuGetPackageExplorer"
+if ($isPowerfulPc) {
+    Install-WingetPackage -Id "9WZDNCRDMDM3" -Source "msstore" -AppxName "50582LuanNguyen.NuGetPackageExplorer"
+}
 # Spotify
 Install-WingetPackage -Id "9NCBCSZSJRSB" -Source "msstore" -AppxName "SpotifyAB.SpotifyMusic"
 # Netflix
