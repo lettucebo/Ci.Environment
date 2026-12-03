@@ -30,13 +30,15 @@ server 與 `herdr server` 在使用者登入時啟動；使用 SSH 前，使用�
 
 ## Moshi Hook
 
-步驟 6 會在**每台 Windows 主機**安裝最新版 Moshi Hook，啟用 usage collection、host metrics、always-on discovery、自動更新、inline visuals、所有 port 的 preview 掃描與 Git background fetch，並關閉 mute-push、巢狀 agent 與無 multiplexer 時的推播抑制。腳本會替已有設定根目錄的 agent 安裝 hooks、保留既有 hooks，不強制建立未使用的 agent 設定。`C:\Source\Repos` 會附加到 Files root 清單而不取代既有值；若目錄不存在則回報 `manual_action_required`。已配對主機也會啟用並驗證 end-to-end encryption（E2EE），不輪替既有金鑰。設定先寫入，再重啟 `MoshiHookServe` 使用者登入排程。這是背景 daemon，不是 Windows SCM service；桌面使用者需保持登入，主機需保持喚醒。沒有待處理核准時，Moshi Hook 會自動安裝更新並重新啟動。此流程不安裝獨立原生 Moshi Desktop installer 或選用的 Moshi Skill。
+步驟 6 會在**每台 Windows 主機**安裝最新版 Moshi Hook，啟用 usage collection、host metrics、always-on discovery、自動更新、inline visuals、所有 port 的 preview 掃描與 Git background fetch，並關閉 mute-push、巢狀 agent 與無 multiplexer 時的推播抑制。腳本會替已有設定根目錄的 agent 安裝 hooks、保留既有 hooks，不強制建立未使用的 agent 設定。`C:\Source\Repos` 會附加到 Files root 清單而不取代既有值；若目錄不存在則回報 `manual_action_required`。已配對的 SSH host（`MONEY-PC`、`MONEY-LP3`）另會啟用並驗證 end-to-end encryption（E2EE），不輪替既有金鑰；其他電腦會保留原有 E2EE 狀態，不啟用也不停用。設定先寫入，再重啟 `MoshiHookServe` 使用者登入排程。這是背景 daemon，不是 Windows SCM service；桌面使用者需保持登入，主機需保持喚醒。沒有待處理核准時，Moshi Hook 會自動安裝更新並重新啟動。此流程不安裝獨立原生 Moshi Desktop installer 或選用的 Moshi Skill。
 
 此原生 Windows 整合仍是 experimental POC。Chat View、回覆／核准、Usage providers、Files、Diff 與 Browser Preview 取決於已安裝的 agent、Windows 支援、provider 登入狀態及適用的 Moshi 訂閱；啟用設定不會解鎖 Pro，也不代表已實測所有功能。Browser Preview 另需已有執行中的 dev server，macOS-only 功能不會安裝。配對前請閱讀 [Moshi 資料隱私說明](https://getmoshi.app/docs/hooks#data-privacy)；agent 事件與 Usage 同步可能會傳送至 Moshi 服務。
 
-`Install-All` kickoff 會在每台尚未配對的 Windows 主機詢問 pairing token；單獨執行步驟 6 時則在腳本開頭提問。`Install-All` 交接的暫存 token 會以 DPAPI 加密保存於 `C:\ProgramData\CiEnvironment`，並由 orchestrated Step 6 使用後刪除。若略過配對或配對失敗，本機 Moshi Desktop 仍會啟動，但手機推播、Usage 同步與 E2EE 會保留為 `manual_action_required`；請以登入桌面之同一帳號開啟一個**新的提權 PowerShell 7 視窗**，重新執行步驟 6 並輸入有效 pairing token。
+`Install-All` kickoff 會在每台尚未配對的 Windows 主機詢問 pairing token；單獨執行步驟 6 時則在腳本開頭提問。`Install-All` 交接的暫存 token 會以 DPAPI 加密保存於 `C:\ProgramData\CiEnvironment`，並由 orchestrated Step 6 使用後刪除。若略過配對或配對失敗，本機 Moshi Desktop 仍會啟動，但手機推播與 Usage 同步會保留為 `manual_action_required`；在 SSH host 上，E2EE 也會等到配對成功才啟用。請以登入桌面之同一帳號開啟一個**新的提權 PowerShell 7 視窗**，重新執行步驟 6 並輸入有效 pairing token。
 
-每台已成功配對的主機都會啟用並重新檢查 E2EE。若啟用或驗證失敗，步驟 6 會回報 `manual_action_required`，但本機 daemon 仍會繼續執行。手機只有在透過 SSH 連上該主機後才能取得 E2EE 金鑰；未設定 SSH 的主機因此會在手機事件／Usage 顯示加密狀態，直到加入 SSH 存取並由手機連線，但本機 Moshi web UI 仍可使用。
+只有已配對的 SSH host（`MONEY-PC`、`MONEY-LP3`）會啟用並重新檢查 E2EE。若啟用或驗證失敗，步驟 6 會回報 `manual_action_required`，但本機 daemon 仍會繼續執行。手機必須透過 SSH 連上該主機，才能取得 E2EE 金鑰；詳見 [Moshi E2EE 說明](https://getmoshi.app/docs/e2ee)。
+
+非 SSH host 的 E2EE 狀態完全不由步驟 6 檢查、啟用或停用。若 E2EE 原本就是關閉，配對後手機即可直接閱讀**新事件**與 Usage，不需 SSH 交換金鑰；HTTPS 只保護傳輸，Moshi 服務中繼的未加密 event、通知、核准內容與 Usage 對 Moshi 伺服器仍是可讀的。若該主機原先已開啟 E2EE，步驟 6 會保留設定；沒有透過 SSH 取得金鑰的手機仍會看到加密項目或通用通知，腳本不會自動停用既有 E2EE。
 
 腳本以 `-SkipService` 呼叫 upstream installer，避免在步驟 6 套用設定前先啟動 daemon，或讓安裝卡在等待該長駐子程序。之後由步驟 6 啟動既有 `MoshiHookServe` 排程，並更新自身 process PATH。其他已開啟的終端仍保留舊 PATH；請直接使用 stable 執行檔，不需重新安裝：
 

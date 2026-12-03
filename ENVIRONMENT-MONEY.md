@@ -56,7 +56,7 @@
 
 - [Microsoft WSL containers（wslc）](https://learn.microsoft.com/windows/wsl/wsl-container)：Windows 工作站改用原生容器，不安裝 Docker Desktop。需要 WSL / wslc 3.0.5 以上；提升的安裝與清理入口需要既有 gsudo 2.6.1 以上，容器執行於同帳號的一般權限 session。資料卷與日常操作見 [README.zh-TW.md](README.zh-TW.md#wsl-containers)。
 
-- [Moshi Hook](https://getmoshi.app/docs/hooks)：在每台 Windows 主機安裝免費的 `moshi` / `moshi-hook` CLI、browser-based Moshi Desktop UI 與已偵測 agent 的 hooks；步驟 6 啟用所有 Windows 可用的免費功能，配對後啟用 E2EE。手機必須透過 SSH 連上該主機才能取得 E2EE 金鑰，未配對時本機 `moshi` 仍可使用。
+- [Moshi Hook](https://getmoshi.app/docs/hooks)：在每台 Windows 主機安裝免費的 `moshi` / `moshi-hook` CLI、browser-based Moshi Desktop UI 與已偵測 agent 的 hooks；步驟 6 啟用 Windows 可用的免費 Hook 設定，僅 `MONEY-PC`、`MONEY-LP3` 配對後啟用 E2EE。非 SSH host 的既有 E2EE 設定會保留；未配對時本機 `moshi` 仍可使用。
 
 - [Visual Studio Enterprise 2017](https://www.visualstudio.com/)
   - 若安裝英文版的人，也可以透過安裝中心額外安裝**語言套件 - 繁體中文**。

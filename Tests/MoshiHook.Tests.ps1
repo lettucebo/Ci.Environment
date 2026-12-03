@@ -50,6 +50,17 @@ foreach ($name in 'Invoke-MoshiPairingKickoff', 'Test-MoshiPairingCanPrompt') {
 function Assert($Condition, [string]$Message) {
     if (-not $Condition) { throw "FAIL: $Message" }
 }
+$remoteHostsAssignment = @($ast.EndBlock.Statements | Where-Object {
+    $_ -is [Management.Automation.Language.AssignmentStatementAst] -and
+    $_.Left.Extent.Text -ceq '$remoteHosts'
+})
+Assert ($remoteHostsAssignment.Count -eq 1) 'Step 6 must declare exactly one shared remote-host list'
+$declaredRemoteHosts = @(& ([scriptblock]::Create($remoteHostsAssignment[0].Right.Extent.Text)))
+$expectedRemoteHosts = @('MONEY-PC', 'MONEY-LP3')
+Assert ($declaredRemoteHosts.Count -eq $expectedRemoteHosts.Count -and
+    @($declaredRemoteHosts | Where-Object { $_ -notin $expectedRemoteHosts }).Count -eq 0 -and
+    @($expectedRemoteHosts | Where-Object { $_ -notin $declaredRemoteHosts }).Count -eq 0
+) 'SSH-host and Moshi E2EE setup must remain limited to MONEY-PC and MONEY-LP3'
 function New-FixtureSecureString {
     param([string]$Value = 'fixture-token')
     $secure = [Security.SecureString]::new()
@@ -63,7 +74,9 @@ function Invoke-MoshiHookProcess {
     $script:calls.Add($command)
     if ($command -eq $script:failCommand) { throw 'fixture settings failure' }
     if ($command -eq 'pair') { $script:paired = $true }
-    if ($command -eq 'e2ee enable') { $script:e2eeEnabled = $true }
+    if ($command -eq 'e2ee enable' -and -not $script:keepE2eeOffAfterEnable) {
+        $script:e2eeEnabled = $true
+    }
     if ($command -like 'set files-roots *') {
         $value = $command.Substring('set files-roots '.Length)
         $script:filesRoots = @($value -split ',' | ForEach-Object { $_.Trim() })
@@ -227,6 +240,7 @@ function Reset-MoshiFixture {
     $script:reposRootExists = $true
     $script:filesRoots = @('C:\Existing Root')
     $script:e2eeEnabled = $false
+    $script:keepE2eeOffAfterEnable = $false
     $script:handoffExists = $true
     $script:encryptedHandoff = 'fixture-encrypted-token'
     $script:promptToken = New-FixtureSecureString
@@ -266,11 +280,13 @@ param([string]$OutputPath, [string]$FilesRoots)
         }
     }
 
-    foreach ($hostName in 'MONEY-PC', 'MONEY-LP3', 'MONEY-SLS2') {
+    foreach ($hostName in 'MONEY-PC', 'MONEY-LP3', 'MONEY-SLS2', 'MONEY-LP8') {
         $env:COMPUTERNAME = $hostName
         $env:Path = 'C:\Windows\System32'
         Reset-MoshiFixture
-        Install-MoshiHook -PairingToken $null
+        $enableE2ee = $hostName -in $declaredRemoteHosts
+        Assert ($enableE2ee -eq ($hostName -in $expectedRemoteHosts)) "$hostName must use the declared SSH-host split"
+        Install-MoshiHook -PairingToken $null -EnableE2ee $enableE2ee
         Assert ($warnings.Count -eq 0) "$hostName setup must not warn: $($warnings.Message)"
         $installerCalls = @($calls | Where-Object { $_ -like '* -EncodedCommand *' })
         Assert ($installerCalls.Count -eq 1) 'run one installer'
@@ -286,7 +302,7 @@ param([string]$OutputPath, [string]$FilesRoots)
             'set auto-update auto', 'set suppress-nested-agent-push off',
             'set suppress-push-without-mux off', 'set mute-push off',
             'set scan-ports all', 'set git-background-fetch on', 'set inline-visuals on',
-            'install', 'e2ee enable'
+            'install'
         )) {
             Assert ($calls.Contains($command)) "missing command: $command"
             Assert ($calls.IndexOf($command) -lt $calls.IndexOf('start')) "$command must run before daemon startup"
@@ -295,8 +311,16 @@ param([string]$OutputPath, [string]$FilesRoots)
         Assert ($calls.Contains('query:set files-roots')) 'read the existing Files roots before writing'
         Assert ($calls.Contains('set files-roots C:\Existing Root,C:\Source\Repos')) "$hostName must append the repository root without replacing existing roots"
         Assert ($calls.IndexOf('set files-roots C:\Existing Root,C:\Source\Repos') -lt $calls.IndexOf('start')) 'Files root must be applied before daemon startup'
-        Assert ($calls.Contains('query:e2ee status')) 'check E2EE before enabling it'
-        Assert ($calls.IndexOf('e2ee enable') -lt $calls.IndexOf('start')) 'enable E2EE before daemon startup'
+        Assert ($calls.Contains('query:e2ee status') -eq $enableE2ee) "$hostName E2EE status probe must match its SSH-host status"
+        Assert ($calls.Contains('e2ee enable') -eq $enableE2ee) "$hostName E2EE enablement must match its SSH-host status"
+        if ($enableE2ee) {
+            Assert ($calls.FindAll([Predicate[string]]{ param($item) $item -eq 'query:e2ee status' }).Count -eq 2) "$hostName must check E2EE before and after enablement"
+            Assert ($calls.IndexOf('query:e2ee status') -lt $calls.IndexOf('e2ee enable')) 'check E2EE before enabling it'
+            Assert ($calls.IndexOf('e2ee enable') -lt $calls.IndexOf('start')) 'enable E2EE before daemon startup'
+            Assert ($calls.IndexOf('query:e2ee status', $calls.IndexOf('e2ee enable')) -lt $calls.IndexOf('start')) 'verify E2EE before daemon startup'
+        } else {
+            Assert (-not $calls.Contains('e2ee disable')) 'must not auto-disable existing E2EE on non-SSH hosts'
+        }
         Assert ($calls.FindAll([Predicate[string]]{ param($item) $item -eq 'register' }).Count -eq 1) 'register exactly once'
         Assert ($calls.FindAll([Predicate[string]]{ param($item) $item -eq 'start' }).Count -eq 1) 'start exactly once'
         Assert ($registered.Name -eq 'MoshiHookServe') 'preserve task name'
@@ -315,52 +339,98 @@ param([string]$OutputPath, [string]$FilesRoots)
 
     Reset-MoshiFixture
     $script:e2eeEnabled = $true
-    $script:filesRoots = @('C:\Other Root', 'C:\Source\Repos')
     Install-MoshiHook -PairingToken $null
+    Assert ($warnings.Count -eq 0) 'non-SSH hosts must preserve existing E2EE without warnings'
+    Assert (-not ($calls | Where-Object { $_ -like '*e2ee*' })) 'default parameter must not inspect, enable, or disable E2EE'
+    Assert ($calls.Contains('start')) 'default non-E2EE setup must still start local Moshi'
+
+    Reset-MoshiFixture
+    $script:e2eeEnabled = $true
+    $script:filesRoots = @('C:\Other Root', 'C:\Source\Repos')
+    Install-MoshiHook -PairingToken $null -EnableE2ee $true
     Assert ($warnings.Count -eq 0) 'already-configured hosts must remain warning-free'
+    Assert ($calls.FindAll([Predicate[string]]{ param($item) $item -eq 'query:e2ee status' }).Count -eq 1) 'check existing E2EE once'
     Assert (-not $calls.Contains('e2ee enable')) 'do not re-enable or rotate existing E2EE'
     Assert (-not ($calls | Where-Object { $_ -like 'set files-roots*' })) 'do not rewrite Files roots when C:\Source\Repos is already present'
 
     Reset-MoshiFixture
     $script:reposRootExists = $false
     $script:e2eeEnabled = $true
-    Install-MoshiHook -PairingToken $null
+    Install-MoshiHook -PairingToken $null -EnableE2ee $false
     Assert ($warnings.Count -eq 1 -and $warnings[0].Item -eq 'moshi-hook.files-roots' -and
         $warnings[0].Status -eq 'manual_action_required') 'missing repository directory must warn explicitly'
     Assert (-not ($calls | Where-Object { $_ -like 'set files-roots*' })) 'leave Files roots unchanged when the repository directory is missing'
+    Assert (-not ($calls | Where-Object { $_ -like '*e2ee*' })) 'preserve existing E2EE without inspecting or changing it on non-SSH hosts'
     Assert ($calls.Contains('start')) 'a missing Files root must not block local Moshi startup'
 
     Reset-MoshiFixture
     $script:failQuery = 'set files-roots'
     $script:e2eeEnabled = $true
-    Install-MoshiHook -PairingToken $null
+    Install-MoshiHook -PairingToken $null -EnableE2ee $false
     Assert ($warnings.Count -eq 1 -and $warnings[0].Item -eq 'moshi-hook.files-roots' -and
         $warnings[0].Message -like '*fixture query failure*') 'report a Files-root query failure without guessing or replacing roots'
+    Assert (-not ($calls | Where-Object { $_ -like '*e2ee*' })) 'Files-root failure must not trigger any E2EE action on non-SSH hosts'
     Assert ($calls.Contains('start')) 'a Files-root query failure must not block local Moshi startup'
 
     Reset-MoshiFixture
     $script:paired = $false
-    Install-MoshiHook -PairingToken (New-FixtureSecureString)
+    Install-MoshiHook -PairingToken (New-FixtureSecureString) -EnableE2ee $true
     Assert ($warnings.Count -eq 0) "successful pairing must complete setup without warnings: $($warnings.Message -join '; ')"
     Assert ($calls.Contains('pair')) 'use the supplied pairing token'
+    Assert ($calls.IndexOf('pair') -lt $calls.IndexOf('query:e2ee status')) 'check E2EE after successful pairing'
     Assert ($calls.Contains('e2ee enable')) 'enable E2EE after successful pairing'
     Assert ($calls.IndexOf('e2ee enable') -lt $calls.IndexOf('start')) 'new E2EE setup must precede daemon startup'
+    Assert ($calls.FindAll([Predicate[string]]{ param($item) $item -eq 'query:e2ee status' }).Count -eq 2) 'verify E2EE after enabling it'
+    Assert ($calls.IndexOf('query:e2ee status', $calls.IndexOf('e2ee enable')) -gt $calls.IndexOf('e2ee enable')) 'post-enable E2EE status check must follow the enable command'
 
     Reset-MoshiFixture
     $script:paired = $false
     $script:failCommand = 'pair'
-    Install-MoshiHook -PairingToken (New-FixtureSecureString)
+    Install-MoshiHook -PairingToken (New-FixtureSecureString) -EnableE2ee $true
     Assert ($warnings.Count -eq 1 -and $warnings[0].Item -eq 'moshi-hook.pair' -and
         $warnings[0].Status -eq 'manual_action_required') 'pairing failure must be isolated as manual follow-up'
     Assert ($warnings[0].Message -like '*E2EE*' -and $warnings[0].Message -like '*Local Moshi Desktop*') 'explain the pairing/E2EE/local Desktop consequence'
-    Assert ($calls.Contains('start') -and -not $calls.Contains('e2ee enable')) 'pairing failure must not block local Moshi or attempt unpaired E2EE'
+    Assert ($calls.Contains('start') -and -not ($calls | Where-Object { $_ -like '*e2ee*' })) 'pairing failure must not block local Moshi or inspect/enable unpaired E2EE'
+
+    Reset-MoshiFixture
+    $script:paired = $true
+    $script:failCommand = 'pair'
+    Install-MoshiHook -PairingToken (New-FixtureSecureString) -EnableE2ee $true
+    Assert ($warnings.Count -eq 1 -and $warnings[0].Item -eq 'moshi-hook.pair') 'failed token pairing must override stale pairing state'
+    Assert (-not ($calls | Where-Object { $_ -like '*e2ee*' })) 'failed token pairing must not enable E2EE merely because secrets.json still exists'
+    Assert ($calls.Contains('start')) 'failed token pairing with existing secrets must not block local Moshi'
+
+    Reset-MoshiFixture
+    $script:paired = $false
+    $script:failCommand = 'pair'
+    Install-MoshiHook -PairingToken (New-FixtureSecureString) -EnableE2ee $false
+    Assert ($warnings.Count -eq 1 -and $warnings[0].Item -eq 'moshi-hook.pair' -and
+        $warnings[0].Status -eq 'manual_action_required') 'non-SSH pairing failure must remain manual follow-up'
+    Assert ($warnings[0].Message -notlike '*E2EE*' -and $warnings[0].Message -like '*mobile push*' -and
+        $warnings[0].Message -like '*Local Moshi Desktop*') 'non-SSH pairing warning must describe push/Usage without E2EE'
+    Assert ($calls.Contains('start') -and -not ($calls | Where-Object { $_ -like '*e2ee*' })) 'non-SSH pairing failure must preserve E2EE and still start local Moshi'
+
+    Reset-MoshiFixture
+    $script:paired = $false
+    Install-MoshiHook -PairingToken (New-FixtureSecureString) -EnableE2ee $false
+    Assert ($warnings.Count -eq 0) 'successful non-SSH pairing must complete setup without warnings'
+    Assert ($calls.Contains('pair') -and $calls.Contains('start')) 'non-SSH pairing must pair and start local Moshi'
+    Assert (-not ($calls | Where-Object { $_ -like '*e2ee*' })) 'successful non-SSH pairing must leave E2EE untouched'
 
     Reset-MoshiFixture
     $script:failCommand = 'e2ee enable'
-    Install-MoshiHook -PairingToken $null
+    Install-MoshiHook -PairingToken $null -EnableE2ee $true
     Assert ($warnings.Count -eq 1 -and $warnings[0].Item -eq 'moshi-hook.e2ee' -and
         $warnings[0].Status -eq 'manual_action_required') 'E2EE failure must be reported without failing setup'
     Assert ($calls.Contains('start')) 'E2EE failure must not block local Moshi startup'
+
+    Reset-MoshiFixture
+    $script:keepE2eeOffAfterEnable = $true
+    Install-MoshiHook -PairingToken $null -EnableE2ee $true
+    Assert ($warnings.Count -eq 1 -and $warnings[0].Item -eq 'moshi-hook.e2ee' -and
+        $warnings[0].Message -like '*did not report enabled*') 'E2EE must be rechecked after enablement'
+    Assert ($calls.FindAll([Predicate[string]]{ param($item) $item -eq 'query:e2ee status' }).Count -eq 2) 'failed post-enable check must still query E2EE twice'
+    Assert ($calls.Contains('start')) 'post-enable E2EE verification failure must not block local Moshi startup'
 
     Reset-MoshiFixture
     $env:CI_ENV_ORCHESTRATED = '1'
@@ -368,6 +438,19 @@ param([string]$OutputPath, [string]$FilesRoots)
     $env:CI_ENV_MOSHI_PAIRING_HANDOFF_READY = '1'
     Install-MoshiHook -PairingToken $null
     Assert ($calls.Contains('handoff-cleanup') -and -not $handoffExists) 'orchestrated Step 6 must consume and delete the handoff'
+
+    Reset-MoshiFixture
+    $script:paired = $false
+    $script:failCommand = 'pair'
+    $env:CI_ENV_ORCHESTRATED = '1'
+    $env:CI_ENV_STEP_RESULT_PATH = 'C:\ProgramData\CiEnvironment\logs\fixture\result.json'
+    $env:CI_ENV_MOSHI_PAIRING_HANDOFF_READY = '1'
+    $env:MOSHI_PAIRING_TOKEN = 'fixture-inherited-token'
+    Install-MoshiHook -PairingToken (New-FixtureSecureString) -EnableE2ee $false
+    Assert ($calls.Contains('handoff-cleanup') -and -not $handoffExists) 'non-SSH pairing failure must still consume the orchestrator handoff'
+    Assert ([string]::IsNullOrEmpty($env:MOSHI_PAIRING_TOKEN)) 'non-SSH pairing failure must clear the pairing environment variable'
+    Assert ($warnings.Count -eq 1 -and $warnings[0].Item -eq 'moshi-hook.pair') 'non-SSH handoff pairing failure must remain isolated'
+    Assert ($calls.Contains('start') -and -not ($calls | Where-Object { $_ -like '*e2ee*' })) 'non-SSH handoff pairing failure must not touch E2EE or block startup'
 
     Reset-MoshiFixture
     $env:CI_ENV_ORCHESTRATED = '1'
@@ -445,11 +528,16 @@ param([string]$OutputPath, [string]$FilesRoots)
     $null = Invoke-MoshiPairingKickoff -ComputerName 'MONEY-SLS2'
     Assert ($calls.Contains('handoff-cleanup') -and -not $calls.Contains('prompt')) 'fresh kickoff must clear stale handoff state and skip prompting when already paired'
 
-    $moshiInstallCalls = @([regex]::Matches(
-        $ast.Extent.Text,
-        '(?m)^\s*Install-MoshiHook -PairingToken \$script:MoshiPairingToken\s*$'
-    ))
+    $moshiInstallCalls = @($ast.FindAll({
+        param($node)
+        $node -is [Management.Automation.Language.CommandAst] -and
+        $node.GetCommandName() -eq 'Install-MoshiHook'
+    }, $true))
     Assert ($moshiInstallCalls.Count -eq 1) 'top-level Step 6 must install Moshi Hook exactly once for every host'
+    Assert ($moshiInstallCalls[0].Extent.Text.Contains('-PairingToken $script:MoshiPairingToken')) 'Step 6 must pass the pairing handoff to Moshi Hook setup'
+    Assert ($moshiInstallCalls[0].Extent.Text.Contains(
+        '-EnableE2ee ($env:COMPUTERNAME -in $remoteHosts)'
+    )) 'Step 6 must enable E2EE only from the shared SSH-host list'
     Assert (-not [regex]::IsMatch(
         $ast.Extent.Text,
         '(?s)if\s*\(\$env:COMPUTERNAME\s+-in\s+\$remoteHosts\)\s*\{\s*Install-MoshiHook'
@@ -508,17 +596,26 @@ param([string]$OutputPath, [string]$FilesRoots)
     }
     Reset-MoshiFixture
     $script:paired = $false
-    Install-MoshiHook -PairingToken $null
+    Install-MoshiHook -PairingToken $null -EnableE2ee $true
     Assert ($warnings.Count -eq 1 -and $warnings[0].Item -eq 'moshi-hook' -and
         $warnings[0].Status -eq 'manual_action_required') 'preserve the unpaired manual-action warning'
     Assert ($warnings[0].Message -like '*Local Moshi Desktop*' -and
-        $warnings[0].Message -like '*E2EE*') 'unpaired warning must explain local Desktop and deferred E2EE'
-    Assert ($calls.Contains('start') -and -not $calls.Contains('e2ee enable')) 'start local Moshi but defer E2EE while unpaired'
+        $warnings[0].Message -like '*E2EE*') 'SSH-host warning must explain local Desktop and deferred E2EE'
+    Assert ($calls.Contains('start') -and -not ($calls | Where-Object { $_ -like '*e2ee*' })) 'start local Moshi but defer E2EE while unpaired'
+
+    Reset-MoshiFixture
+    $script:paired = $false
+    Install-MoshiHook -PairingToken $null
+    Assert ($warnings.Count -eq 1 -and $warnings[0].Item -eq 'moshi-hook' -and
+        $warnings[0].Status -eq 'manual_action_required') 'non-SSH hosts must preserve the unpaired manual-action warning'
+    Assert ($warnings[0].Message -like '*Local Moshi Desktop*' -and
+        $warnings[0].Message -like '*mobile push*' -and $warnings[0].Message -notlike '*E2EE*') 'non-SSH unpaired warning must describe push/Usage without E2EE'
+    Assert ($calls.Contains('start') -and -not ($calls | Where-Object { $_ -like '*e2ee*' })) 'non-SSH unpaired setup must not inspect or change E2EE'
     Reset-MoshiFixture
     $script:doctorJson = $cases[0].Json
     Install-MoshiHook -PairingToken $null
     Assert ($warnings.Count -eq 1 -and $warnings[0].Item -eq 'moshi-hook.readiness') 'wire diagnostic warning into the installer without generic setup failure'
-    Write-Output "PASS: Moshi all-host free features, pairing, E2EE, startup ordering and readiness ($($cases.Count) diagnostic failure cases)."
+    Write-Output "PASS: Moshi all-host free features, pairing, SSH-host-only E2EE, startup ordering and readiness ($($cases.Count) diagnostic failure cases)."
 } finally {
     $env:COMPUTERNAME = $originalComputerName
     $env:Path = $originalPath

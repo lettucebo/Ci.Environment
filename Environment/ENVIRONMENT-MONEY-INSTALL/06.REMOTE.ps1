@@ -299,7 +299,10 @@ function Remove-IncompleteMoshiReleases {
     }
 }
 function Install-MoshiHook {
-    param([AllowNull()][System.Security.SecureString]$PairingToken)
+    param(
+        [AllowNull()][System.Security.SecureString]$PairingToken,
+        [bool]$EnableE2ee = $false
+    )
     $pairingPath = Join-Path (Join-Path $env:ProgramData 'CiEnvironment') 'moshi-pairing.dat'
     try {
         Remove-IncompleteMoshiReleases
@@ -358,19 +361,31 @@ function Install-MoshiHook {
                 $pairingSucceeded = $true
             } catch {
                 $pairingFailed = $true
+                $pairingMessage = if ($EnableE2ee) {
+                    'Moshi pairing failed, so E2EE cannot be enabled yet. Local Moshi Desktop still works.'
+                } else {
+                    'Moshi pairing failed, so mobile push and Usage sync are not configured yet. Local Moshi Desktop still works.'
+                }
                 Add-StepWarning -Item 'moshi-hook.pair' -Status 'manual_action_required' `
-                    -Message "Moshi pairing failed, so E2EE cannot be enabled yet. Local Moshi Desktop still works. Rerun Step 6 (06.REMOTE.ps1) with a valid pairing token: $($_.Exception.Message)"
+                    -Message "$pairingMessage Rerun Step 6 (06.REMOTE.ps1) with a valid pairing token: $($_.Exception.Message)"
             } finally {
                 Remove-Item Env:\MOSHI_PAIRING_TOKEN -ErrorAction SilentlyContinue
                 [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer)
             }
         }
-        $isPaired = $pairingSucceeded -or (Test-Path -LiteralPath $secretsPath -PathType Leaf)
+        $isPaired = -not $pairingFailed -and (
+            $pairingSucceeded -or (Test-Path -LiteralPath $secretsPath -PathType Leaf)
+        )
         if (-not $isPaired -and -not $pairingFailed) {
+            $pairingMessage = if ($EnableE2ee) {
+                "Moshi Hook is installed but not paired, so E2EE cannot be enabled yet. Local Moshi Desktop still works with 'moshi'."
+            } else {
+                "Moshi Hook is installed but not paired, so mobile push and Usage sync are not configured yet. Local Moshi Desktop still works with 'moshi'."
+            }
             Add-StepWarning -Item 'moshi-hook' -Status 'manual_action_required' `
-                -Message "Moshi Hook is installed but not paired, so E2EE cannot be enabled yet. Local Moshi Desktop still works with 'moshi'. Open a new elevated PowerShell 7 window as the signed-in desktop user, rerun Step 6 (06.REMOTE.ps1), and enter the pairing token."
+                -Message "$pairingMessage Open a new elevated PowerShell 7 window as the signed-in desktop user, rerun Step 6 (06.REMOTE.ps1), and enter the pairing token."
         }
-        if ($isPaired) {
+        if ($EnableE2ee -and $isPaired) {
             try {
                 if (-not (Test-MoshiHookE2eeEnabled -Executable $exe)) {
                     Invoke-MoshiHookProcess -Executable $exe -ArgumentList @('e2ee', 'enable')
@@ -873,7 +888,8 @@ try {
     Add-StepWarning -Item 'herdr.remote' -Message "Remote herdr setup did not complete: $($_.Exception.Message)"
 }
 Show-Section -Message "Install and configure Moshi Hook" -Emoji "🐱" -Color "Green"
-Install-MoshiHook -PairingToken $script:MoshiPairingToken
+Install-MoshiHook -PairingToken $script:MoshiPairingToken `
+    -EnableE2ee ($env:COMPUTERNAME -in $remoteHosts)
 
 $elapsed = (Get-Date) - $scriptStart
 foreach ($remoteTempDir in $script:RemoteSetupTempDirs) {
