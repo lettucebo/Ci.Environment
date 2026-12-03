@@ -181,6 +181,689 @@ function New-ProtectedInstallerFile {
     return $path
 }
 
+function Get-HostCpuArchitecture {
+    try {
+        $architecture = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToUpperInvariant()
+        if ($architecture -in @('ARM64', 'X64', 'X86')) { return $architecture }
+    } catch { }
+
+    $environmentArchitecture = if ($env:PROCESSOR_ARCHITEW6432) {
+        $env:PROCESSOR_ARCHITEW6432
+    } else {
+        $env:PROCESSOR_ARCHITECTURE
+    }
+    switch -Regex ($environmentArchitecture) {
+        '^(?i:ARM64)$' { return 'ARM64' }
+        '^(?i:AMD64|X64)$' { return 'X64' }
+        '^(?i:X86)$' { return 'X86' }
+    }
+    throw "Could not determine the host CPU architecture from '$environmentArchitecture'."
+}
+
+function Get-PeFileArchitecture {
+    param([Parameter(Mandatory)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "PE file not found: $Path"
+    }
+    $stream = [IO.File]::Open(
+        $Path,
+        [IO.FileMode]::Open,
+        [IO.FileAccess]::Read,
+        ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+    )
+    try {
+        $reader = [IO.BinaryReader]::new($stream, [Text.Encoding]::ASCII, $true)
+        try {
+            if ($stream.Length -lt 64 -or $reader.ReadUInt16() -ne 0x5A4D) {
+                throw "File is not a valid PE executable: $Path"
+            }
+            $stream.Position = 0x3C
+            $peOffset = $reader.ReadInt32()
+            if ($peOffset -lt 0 -or $peOffset -gt ($stream.Length - 6)) {
+                throw "PE header offset is invalid: $Path"
+            }
+            $stream.Position = $peOffset
+            if ($reader.ReadUInt32() -ne 0x00004550) {
+                throw "PE signature is invalid: $Path"
+            }
+            $machine = $reader.ReadUInt16()
+            switch ($machine) {
+                0x014C { return 'X86' }
+                0x8664 { return 'X64' }
+                0xAA64 { return 'ARM64' }
+                0x01C0 { return 'ARM' }
+                default { throw "Unsupported PE machine value 0x$($machine.ToString('X4')): $Path" }
+            }
+        } finally {
+            $reader.Dispose()
+        }
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+function Test-NoNvmPinInAncestors {
+    param([Parameter(Mandatory)][string]$Path)
+    $current = [IO.Path]::GetFullPath($Path)
+    if (-not (Test-Path -LiteralPath $current -PathType Container)) { return $false }
+    while ($true) {
+        foreach ($pinFile in @('.nvmrc', '.node-version')) {
+            if (Test-Path -LiteralPath (Join-Path $current $pinFile) -PathType Leaf) {
+                return $false
+            }
+        }
+        $parent = Split-Path -Parent $current
+        if ([string]::IsNullOrWhiteSpace($parent) -or $parent -eq $current) { break }
+        $current = $parent
+    }
+    return $true
+}
+
+function Get-TrustedGitExecutable {
+    $programFiles = if (-not [string]::IsNullOrWhiteSpace($env:ProgramW6432)) {
+        $env:ProgramW6432
+    } else {
+        $env:ProgramFiles
+    }
+    $path = Join-Path $programFiles 'Git\cmd\git.exe'
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        throw "Trusted native Git was not found at '$path'."
+    }
+    $current = $path
+    $trustedOwners = @(
+        'S-1-5-32-544',
+        'S-1-5-18',
+        'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+    )
+    $dangerousRights =
+        [Security.AccessControl.FileSystemRights]::Write -bor
+        [Security.AccessControl.FileSystemRights]::Delete -bor
+        [Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor
+        [Security.AccessControl.FileSystemRights]::ChangePermissions -bor
+        [Security.AccessControl.FileSystemRights]::TakeOwnership
+    while ($true) {
+        $item = Get-Item -LiteralPath $current -Force -ErrorAction Stop
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Git trust path contains a reparse point: $current"
+        }
+        $acl = Get-Acl -LiteralPath $current -ErrorAction Stop
+        if ($trustedOwners -notcontains
+            $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) {
+            throw "Git trust path has an unexpected owner: $current"
+        }
+        foreach ($ace in $acl.Access) {
+            if ($ace.AccessControlType -ne
+                    [Security.AccessControl.AccessControlType]::Allow -or
+                $ace.PropagationFlags -band
+                    [Security.AccessControl.PropagationFlags]::InheritOnly) {
+                continue
+            }
+            $rights = [Security.AccessControl.FileSystemRights]$ace.FileSystemRights
+            if (($rights -band $dangerousRights) -eq 0) { continue }
+            $sid = $ace.IdentityReference.Translate(
+                [Security.Principal.SecurityIdentifier]
+            ).Value
+            if ($trustedOwners -notcontains $sid) {
+                throw "Git trust path grants unsafe write access to ${sid}: $current"
+            }
+        }
+        if ([string]::Equals(
+                $current.TrimEnd('\'),
+                [IO.Path]::GetFullPath($programFiles).TrimEnd('\'),
+                [StringComparison]::OrdinalIgnoreCase
+            )) {
+            break
+        }
+        $parent = Split-Path -Parent $current
+        if ([string]::IsNullOrWhiteSpace($parent) -or $parent -eq $current) {
+            break
+        }
+        $current = $parent
+    }
+    $signature = Get-AuthenticodeSignature -LiteralPath $path -ErrorAction Stop
+    if ($signature.Status -ne 'Valid' -or
+        $signature.SignerCertificate.Subject -notmatch 'Johannes Schindelin') {
+        throw "Git signature is not trusted: $($signature.Status), $($signature.SignerCertificate.Subject)"
+    }
+    $expectedArchitecture = if ((Get-HostCpuArchitecture) -eq 'ARM64') {
+        'ARM64'
+    } else {
+        'X64'
+    }
+    if ((Get-PeFileArchitecture -Path $path) -ne $expectedArchitecture) {
+        throw "Git executable '$path' is not $expectedArchitecture."
+    }
+    return $path
+}
+
+function Invoke-WslcProcess {
+    param(
+        [string]$Executable,
+        [string[]]$ArgumentList,
+        [int]$TimeoutSeconds = 30,
+        [string]$WorkingDirectory = [Environment]::GetFolderPath('UserProfile')
+    )
+    $ErrorActionPreference = 'Stop'
+    $process = $null
+    try {
+        $start = [Diagnostics.ProcessStartInfo]::new()
+        $start.FileName = $Executable
+        $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
+        $start.WorkingDirectory = $WorkingDirectory
+        $start.RedirectStandardInput = $true
+        $start.RedirectStandardOutput = $true
+        $start.RedirectStandardError = $true
+        foreach ($argument in $ArgumentList) { $start.ArgumentList.Add($argument) }
+        $process = [Diagnostics.Process]::new()
+        $process.StartInfo = $start
+        if (-not $process.Start()) { throw 'Verified standard-user CLI could not start.' }
+        $process.StandardInput.Close()
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
+            $process.Kill()
+            return [pscustomobject]@{
+                ExitCode = -1
+                StdOut = ''
+                StdErr = 'CLI timeout; backend completion is unknown. Do not blindly retry mutations.'
+            }
+        }
+        if (-not $stdout.Wait(5000) -or -not $stderr.Wait(5000)) {
+            throw 'CLI output timed out.'
+        }
+        return [pscustomobject]@{
+            ExitCode = $process.ExitCode
+            StdOut = $stdout.Result
+            StdErr = $stderr.Result
+        }
+    } catch {
+        return [pscustomobject]@{ ExitCode = -1; StdOut = ''; StdErr = 'CLI invocation failed.' }
+    } finally {
+        if ($null -ne $process) { $process.Dispose() }
+    }
+}
+
+function Test-WslcProtectedPath {
+    param([string]$Path)
+    $ErrorActionPreference = 'Stop'
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
+        $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+        $trusted = @('S-1-5-32-544', 'S-1-5-18')
+        if (-not $acl.AreAccessRulesProtected -or
+            $trusted -notcontains $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) {
+            return $false
+        }
+        $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+        if ($rules.Count -ne 2) { return $false }
+        foreach ($sid in $trusted) {
+            $rule = @($rules | Where-Object {
+                    $_.IdentityReference.Value -eq $sid -and
+                        $_.AccessControlType -eq 'Allow' -and
+                        $_.FileSystemRights -eq [Security.AccessControl.FileSystemRights]::FullControl
+                })
+            if ($rule.Count -ne 1) { return $false }
+        }
+        return $true
+    } catch { return $false }
+}
+
+function Test-WslcGsudoCopy {
+    param([string]$Directory, [string]$Executable)
+    $ErrorActionPreference = 'Stop'
+    try {
+        if (-not (Test-WslcProtectedPath $Directory) -or
+            -not (Test-WslcProtectedPath $Executable)) {
+            return $false
+        }
+        $signature = Get-AuthenticodeSignature -LiteralPath $Executable -ErrorAction Stop
+        $certificate = $signature.SignerCertificate
+        $info = (Get-Item -LiteralPath $Executable -ErrorAction Stop).VersionInfo
+        $version = $null
+        return ($signature.Status -eq 'Valid' -and $null -ne $certificate -and
+            $certificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -ceq 'Gerardo Grignoli' -and
+            $certificate.Subject -match '(^|,\s*)CN=Gerardo Grignoli(,|$)' -and
+            $certificate.Subject -match '(^|,\s*)O=Gerardo Grignoli(,|$)' -and
+            [version]::TryParse($info.FileVersion, [ref]$version) -and
+            $version -ge [version]'2.6.1')
+    } catch { return $false }
+}
+
+function Remove-WslcProtectedGsudoCopy {
+    param($Copy)
+    $ErrorActionPreference = 'Stop'
+    try {
+        if ($null -eq $Copy -or $Copy -isnot [pscustomobject] -or
+            $Copy.Directory -isnot [string] -or $Copy.Executable -isnot [string]) {
+            return
+        }
+        $root = [Environment]::GetFolderPath('CommonApplicationData')
+        if ((Split-Path $Copy.Directory -Parent) -cne $root -or
+            (Split-Path $Copy.Directory -Leaf) -notmatch '^CiEnvironmentWslc-[a-f0-9]{32}$' -or
+            $Copy.Executable -cne (Join-Path $Copy.Directory 'gsudo.exe')) {
+            throw 'Refusing unexpected staging cleanup path.'
+        }
+        if (Test-Path -LiteralPath $Copy.Executable -ErrorAction Stop) {
+            Remove-Item -LiteralPath $Copy.Executable -Force -ErrorAction Stop
+        }
+        if (Test-Path -LiteralPath $Copy.Directory -ErrorAction Stop) {
+            Remove-Item -LiteralPath $Copy.Directory -Force -ErrorAction Stop
+        }
+        if ((Test-Path -LiteralPath $Copy.Executable -ErrorAction Stop) -or
+            (Test-Path -LiteralPath $Copy.Directory -ErrorAction Stop)) {
+            throw 'Staging still exists.'
+        }
+    } catch {
+        Write-Warning 'Could not remove this invocation''s protected gsudo staging copy.'
+    }
+}
+
+function New-WslcProtectedGsudoCopy {
+    param([string]$SourcePath)
+    $ErrorActionPreference = 'Stop'
+    $copy = $null
+    $accepted = $false
+    try {
+        if ([string]::IsNullOrWhiteSpace($SourcePath) -or $SourcePath.StartsWith('\\') -or
+            -not [IO.Path]::IsPathRooted($SourcePath)) {
+            throw 'No local gsudo source.'
+        }
+        $source = Get-Item -LiteralPath $SourcePath -Force -ErrorAction Stop
+        if ($source.PSIsContainer -or $source.Name -ine 'gsudo.exe' -or
+            ($source.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Invalid gsudo source.'
+        }
+        $parent = Get-Item -LiteralPath $source.DirectoryName -Force -ErrorAction Stop
+        if ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            if ($parent.Name -ine 'Current' -or @($parent.Target).Count -ne 1) {
+                throw 'Unknown gsudo redirect.'
+            }
+            $target = [string]$parent.Target
+            if (-not [IO.Path]::IsPathRooted($target)) {
+                $target = Join-Path $parent.Parent.FullName $target
+            }
+            $SourcePath = Join-Path ([IO.Path]::GetFullPath($target)) 'gsudo.exe'
+        }
+        $SourcePath = [IO.Path]::GetFullPath($SourcePath)
+        if ($SourcePath.StartsWith('\\')) { throw 'UNC source is not allowed.' }
+        $current = $SourcePath
+        while ($current) {
+            if ((Get-Item -LiteralPath $current -Force -ErrorAction Stop).Attributes -band
+                [IO.FileAttributes]::ReparsePoint) {
+                throw 'Unexpected source redirect.'
+            }
+            if ($current -eq [IO.Path]::GetPathRoot($current)) { break }
+            $current = Split-Path $current -Parent
+        }
+        $programData = [Environment]::GetFolderPath('CommonApplicationData')
+        if ($env:ProgramData -cne $programData -or
+            (Get-Item -LiteralPath $programData -Force).Attributes -band
+                [IO.FileAttributes]::ReparsePoint) {
+            throw 'Untrusted staging root.'
+        }
+        $directory = New-ProtectedInstallerDirectory -Prefix 'CiEnvironmentWslc'
+        $copy = [pscustomobject]@{
+            Directory = $directory
+            Executable = (Join-Path $directory 'gsudo.exe')
+        }
+        if ($directory -isnot [string] -or -not (Test-WslcProtectedPath $directory)) {
+            throw 'Unsafe staging directory.'
+        }
+        $file = New-ProtectedInstallerFile -Directory $directory -Name 'gsudo.exe'
+        if ($file -cne $copy.Executable -or -not (Test-WslcProtectedPath $file)) {
+            throw 'Unsafe staging file.'
+        }
+        [IO.File]::WriteAllBytes($file, [IO.File]::ReadAllBytes($SourcePath))
+        if (-not (Test-WslcGsudoCopy -Directory $directory -Executable $file)) {
+            throw 'Protected gsudo publisher, version or ACL verification failed.'
+        }
+        $accepted = $true
+        return $copy
+    } catch {
+        Write-Warning 'No verified protected gsudo copy; standard-user bridge operations skipped.'
+        return $null
+    } finally {
+        if (-not $accepted -and $null -ne $copy) { Remove-WslcProtectedGsudoCopy $copy }
+    }
+}
+
+function Get-WslcIdentity {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    [pscustomobject]@{
+        Sid = $identity.User.Value
+        IsAdministrator = ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole(
+            [Security.Principal.WindowsBuiltInRole]::Administrator
+        )
+    }
+}
+
+function Initialize-WslcContext {
+    $ErrorActionPreference = 'Stop'
+    $script:WslcContext = $null
+    $copy = $null
+    try {
+        $identity = Get-WslcIdentity
+        if ($identity.IsAdministrator) {
+            $source = (Get-Command gsudo.exe -CommandType Application -ErrorAction Stop).Source
+            $copy = New-WslcProtectedGsudoCopy -SourcePath $source
+            if ($null -eq $copy -or $copy -isnot [pscustomobject] -or
+                $copy.Directory -isnot [string] -or $copy.Executable -isnot [string] -or
+                [string]::IsNullOrWhiteSpace($copy.Directory) -or
+                [string]::IsNullOrWhiteSpace($copy.Executable)) {
+                return $false
+            }
+        }
+        $probe = '$i=[Security.Principal.WindowsIdentity]::GetCurrent();[pscustomobject]@{Sid=$i.User.Value;IsAdministrator=([Security.Principal.WindowsPrincipal]::new($i)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)}|ConvertTo-Json -Compress'
+        $exe = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+        $arguments = @(
+            '-NoProfile', '-NonInteractive', '-EncodedCommand',
+            [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($probe))
+        )
+        if ($identity.IsAdministrator) {
+            $arguments = @('--integrity', 'Medium', '--direct', '--loglevel', 'None', $exe) + $arguments
+            $exe = $copy.Executable
+        }
+        $result = Invoke-WslcProcess -Executable $exe -ArgumentList $arguments -TimeoutSeconds 30
+        if ($result.ExitCode -ne 0) { throw 'Identity probe failed.' }
+        $observed = $result.StdOut | ConvertFrom-Json -ErrorAction Stop
+        if ($observed -isnot [pscustomobject] -or $observed.Sid -cne $identity.Sid -or
+            $observed.IsAdministrator -isnot [bool] -or $observed.IsAdministrator) {
+            throw 'Identity probe did not confirm the same standard user.'
+        }
+        $script:WslcContext = [pscustomobject]@{ Copy = $copy }
+        return $true
+    } catch {
+        Write-Warning 'Could not verify the same-SID Medium-integrity bridge; no runtime operations performed.'
+        return $false
+    } finally {
+        if ($null -eq $script:WslcContext -and $null -ne $copy) {
+            Remove-WslcProtectedGsudoCopy $copy
+        }
+    }
+}
+
+function Invoke-WslcCommand {
+    param(
+        [string]$Executable,
+        [string[]]$ArgumentList,
+        [int]$TimeoutSeconds = 30,
+        [string]$WorkingDirectory = [Environment]::GetFolderPath('UserProfile')
+    )
+    $ErrorActionPreference = 'Stop'
+    try {
+        if ($null -eq $script:WslcContext) {
+            throw 'No verified standard-user context.'
+        }
+        if ($null -ne $script:WslcContext.Copy) {
+            $copy = $script:WslcContext.Copy
+            $ArgumentList = @(
+                '--integrity', 'Medium', '--direct', '--loglevel', 'None', $Executable
+            ) + $ArgumentList
+            $Executable = $copy.Executable
+        }
+        return Invoke-WslcProcess -Executable $Executable -ArgumentList $ArgumentList `
+            -TimeoutSeconds $TimeoutSeconds -WorkingDirectory $WorkingDirectory
+    } catch {
+        return [pscustomobject]@{
+            ExitCode = -1
+            StdOut = ''
+            StdErr = 'No verified standard-user context.'
+        }
+    }
+}
+
+function Invoke-StandardUserCli {
+    param(
+        [Parameter(Mandatory)][string]$Executable,
+        [string[]]$ArgumentList = @(),
+        [Parameter(Mandatory)][string]$WorkingDirectory,
+        [int]$TimeoutSeconds = 300
+    )
+    $result = Invoke-WslcCommand -Executable $Executable -ArgumentList $ArgumentList `
+        -WorkingDirectory $WorkingDirectory -TimeoutSeconds $TimeoutSeconds
+    if ($result.ExitCode -ne 0) {
+        throw "'$Executable' exited $($result.ExitCode): $($result.StdErr)"
+    }
+    return [string]$result.StdOut
+}
+
+function Get-PhysicalWingetExecutable {
+    $package = Get-AppxPackage -Name 'Microsoft.DesktopAppInstaller' `
+        -ErrorAction SilentlyContinue |
+        Sort-Object Version -Descending |
+        Select-Object -First 1
+    if (-not $package -or
+        [string]::IsNullOrWhiteSpace([string]$package.InstallLocation)) {
+        throw 'Microsoft.DesktopAppInstaller could not be resolved.'
+    }
+    $path = Join-Path $package.InstallLocation 'winget.exe'
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        throw "The physical winget.exe was not found at '$path'."
+    }
+    return $path
+}
+
+function Get-NvmV1MigrationEvidence {
+    $evidence = [Collections.Generic.List[string]]::new()
+    $legacyRoot = Join-Path $env:LOCALAPPDATA 'nvm'
+    if (Test-Path -LiteralPath $legacyRoot -PathType Container) {
+        $evidence.Add("legacy directory '$legacyRoot'")
+    }
+    $expectedV2Root = Join-Path $env:LOCALAPPDATA 'Author Software\nvm'
+    foreach ($scope in @('Machine', 'User')) {
+        $nvmHome = [Environment]::GetEnvironmentVariable('NVM_HOME', $scope)
+        $nvmSymlink = [Environment]::GetEnvironmentVariable('NVM_SYMLINK', $scope)
+        if (-not [string]::IsNullOrWhiteSpace($nvmHome) -and
+            -not [string]::Equals(
+                [IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($nvmHome)).TrimEnd('\'),
+                [IO.Path]::GetFullPath($expectedV2Root).TrimEnd('\'),
+                [StringComparison]::OrdinalIgnoreCase
+            )) {
+            $evidence.Add("$scope NVM_HOME='$nvmHome'")
+        }
+        if (-not [string]::IsNullOrWhiteSpace($nvmSymlink)) {
+            $evidence.Add("$scope NVM_SYMLINK='$nvmSymlink'")
+        }
+    }
+    $legacyRegistrations = @(
+        Get-ItemProperty -Path @(
+            'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+            'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+        ) -ErrorAction SilentlyContinue | Where-Object {
+            $version = $null
+            ($_.DisplayName -match 'NVM for Windows 1\.' -or
+                $_.DisplayName -eq 'NVM for Windows 1.2.2' -or
+                $_.PSChildName -match '40078385-F676-4C61-9A9C-F9028599D6D3') -and
+                (
+                    -not $_.DisplayVersion -or
+                    -not [version]::TryParse([string]$_.DisplayVersion, [ref]$version) -or
+                    $version.Major -lt 2
+                )
+        }
+    )
+    foreach ($registration in $legacyRegistrations) {
+        $evidence.Add(
+            "registration '$($registration.PSChildName)' ($($registration.DisplayVersion))"
+        )
+    }
+    return @($evidence | Select-Object -Unique)
+}
+
+function Ensure-NvmForWindowsAtMediumIntegrity {
+    param(
+        [Parameter(Mandatory)][string]$HostArchitecture,
+        [Parameter(Mandatory)][string]$WorkingDirectory
+    )
+    $nvmPath = Join-Path $env:LOCALAPPDATA 'Author Software\nvm\nvm.exe'
+    $expectedArchitecture = if ($HostArchitecture -eq 'ARM64') { 'ARM64' } else { 'X64' }
+    $force = $false
+    if (Test-Path -LiteralPath $nvmPath -PathType Leaf) {
+        $installedArchitecture = Get-PeFileArchitecture -Path $nvmPath
+        if ($installedArchitecture -eq $expectedArchitecture) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $nvmPath -ErrorAction Stop
+            if ($signature.Status -ne 'Valid' -or
+                $signature.SignerCertificate.Subject -notmatch 'Author Software') {
+                throw "The existing NVM for Windows signature is not trusted: $($signature.Status), $($signature.SignerCertificate.Subject)"
+            }
+            return $nvmPath
+        }
+        if ($HostArchitecture -eq 'ARM64' -and $installedArchitecture -eq 'X64') {
+            $force = $true
+        } else {
+            throw "Existing NVM for Windows at '$nvmPath' is $installedArchitecture, not $expectedArchitecture; it was not overwritten."
+        }
+    }
+
+    $migrationEvidence = @(Get-NvmV1MigrationEvidence)
+    if ($migrationEvidence.Count -gt 0) {
+        throw "Automatic NVM v1 migration was blocked because its old data/deletion root is untrusted or ambiguous: $($migrationEvidence -join '; '). Back up or remove the legacy NVM configuration manually, then rerun Step 4."
+    }
+
+    $wingetPath = Get-PhysicalWingetExecutable
+    [void](Invoke-StandardUserCli -Executable $wingetPath `
+        -ArgumentList @('--version') `
+        -WorkingDirectory $WorkingDirectory -TimeoutSeconds 30)
+    $arguments = @(
+        'install', '--id', 'AuthorSoftware.NVMWindows', '--exact',
+        '--source', 'winget', '--scope', 'user', '--silent',
+        '--accept-package-agreements', '--accept-source-agreements',
+        '--disable-interactivity'
+    )
+    if ($HostArchitecture -eq 'ARM64') {
+        $arguments += @('--architecture', 'arm64')
+    }
+    if ($force) { $arguments += '--force' }
+    Show-Info -Message "Installing AuthorSoftware.NVMWindows at Medium integrity for this desktop user..." -Emoji "📦"
+    [void](Invoke-StandardUserCli -Executable $wingetPath `
+        -ArgumentList $arguments -WorkingDirectory $WorkingDirectory `
+        -TimeoutSeconds 900)
+
+    if (-not (Test-Path -LiteralPath $nvmPath -PathType Leaf)) {
+        throw "NVM for Windows installation completed without creating '$nvmPath'."
+    }
+    if ((Get-PeFileArchitecture -Path $nvmPath) -ne $expectedArchitecture) {
+        throw "NVM for Windows did not install as $expectedArchitecture."
+    }
+    $signature = Get-AuthenticodeSignature -LiteralPath $nvmPath -ErrorAction Stop
+    if ($signature.Status -ne 'Valid' -or
+        $signature.SignerCertificate.Subject -notmatch 'Author Software') {
+        throw "Installed NVM for Windows signature is not trusted: $($signature.Status), $($signature.SignerCertificate.Subject)"
+    }
+    $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' +
+        [Environment]::GetEnvironmentVariable('Path', 'User')
+    return $nvmPath
+}
+
+function Get-NvmReleaseVersions {
+    param(
+        [Parameter(Mandatory)][string]$NvmPath,
+        [Parameter(Mandatory)][string]$WorkingDirectory
+    )
+    $json = Invoke-StandardUserCli -Executable $NvmPath `
+        -ArgumentList @('list', 'releases', '--json', '--no-limit') `
+        -WorkingDirectory $WorkingDirectory -TimeoutSeconds 300
+    $releases = @(ConvertFrom-Json -InputObject $json -ErrorAction Stop)
+    $latest = $releases | Where-Object {
+        $_.version -match '^\d+\.\d+\.\d+$'
+    } | Select-Object -First 1
+    $lts = $releases | Where-Object {
+        $_.version -match '^\d+\.\d+\.\d+$' -and $_.lts -eq $true
+    } | Select-Object -First 1
+    if (-not $latest -or -not $lts) {
+        throw 'NVM release catalog did not provide exact Current and LTS Node.js versions.'
+    }
+    return [pscustomobject]@{
+        Current = [string]$latest.version
+        Lts = [string]$lts.version
+    }
+}
+
+function Test-NvmNodeShimSource {
+    param(
+        [Parameter(Mandatory)][string]$Source,
+        [Parameter(Mandatory)][string]$ExpectedShimPath
+    )
+    $sourcePath = [IO.Path]::GetFullPath($Source)
+    $shimPath = [IO.Path]::GetFullPath($ExpectedShimPath)
+    if ([string]::Equals(
+            $sourcePath,
+            $shimPath,
+            [StringComparison]::OrdinalIgnoreCase
+        )) {
+        return $true
+    }
+
+    $shimDirectory = Split-Path -Parent $shimPath
+    $nodeJsDirectory = Join-Path (Split-Path -Parent $shimDirectory) '.nodejs'
+    $nodeJsShim = Join-Path $nodeJsDirectory 'node.exe'
+    if (-not [string]::Equals(
+            $sourcePath,
+            [IO.Path]::GetFullPath($nodeJsShim),
+            [StringComparison]::OrdinalIgnoreCase
+        )) {
+        return $false
+    }
+    try {
+        $link = Get-Item -LiteralPath $nodeJsDirectory -Force -ErrorAction Stop
+        if (-not ($link.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            @($link.Target).Count -ne 1) {
+            return $false
+        }
+        $target = [string]$link.Target
+        if (-not [IO.Path]::IsPathRooted($target)) {
+            $target = Join-Path $link.Parent.FullName $target
+        }
+        return [string]::Equals(
+            [IO.Path]::GetFullPath($target).TrimEnd('\'),
+            [IO.Path]::GetFullPath($shimDirectory).TrimEnd('\'),
+            [StringComparison]::OrdinalIgnoreCase
+        )
+    } catch {
+        return $false
+    }
+}
+
+function Get-StandardUserNodeRuntime {
+    param(
+        [Parameter(Mandatory)][string]$ExpectedShimPath,
+        [Parameter(Mandatory)][string]$WorkingDirectory
+    )
+    $probe = @'
+$command = Get-Command node -CommandType Application -ErrorAction Stop | Select-Object -First 1
+$runtime = & $command.Source -p "JSON.stringify({version:process.version,arch:process.arch})" 2>$null
+if ($LASTEXITCODE -ne 0) { throw "node probe failed with exit code $LASTEXITCODE." }
+[pscustomobject]@{
+    Source = $command.Source
+    Runtime = ($runtime | Select-Object -Last 1 | ConvertFrom-Json)
+} | ConvertTo-Json -Compress -Depth 4
+'@
+    $powershell = Join-Path $env:SystemRoot `
+        'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $encoded = [Convert]::ToBase64String(
+        [Text.Encoding]::Unicode.GetBytes($probe)
+    )
+    $result = Invoke-StandardUserCli -Executable $powershell `
+        -ArgumentList @(
+            '-NoLogo', '-NoProfile', '-NonInteractive',
+            '-EncodedCommand', $encoded
+        ) -WorkingDirectory $WorkingDirectory -TimeoutSeconds 30
+    $runtime = ConvertFrom-Json -InputObject $result -NoEnumerate -ErrorAction Stop
+    if (-not $runtime.Source -or
+        -not (Test-NvmNodeShimSource `
+            -Source ([string]$runtime.Source) `
+            -ExpectedShimPath $ExpectedShimPath)) {
+        throw "PATH resolved node to '$($runtime.Source)', which is not the verified NVM v2 .shim or its .nodejs junction."
+    }
+    return [pscustomobject]@{
+        Source = [string]$runtime.Source
+        version = [string]$runtime.Runtime.version
+        arch = [string]$runtime.Runtime.arch
+    }
+}
+
 Show-Section -Message "Step 4: Extended Setup" -Emoji "🚀" -Color "Magenta"
 $scriptStart = Get-Date
 Show-Info -Message ("Current Time: " + $scriptStart) -Emoji "⏰"
@@ -270,22 +953,145 @@ if ($wslDistros -match 'Ubuntu') {
 
 # [1/9] Install Node.js using nvm (LTS + latest)
 Show-Section -Message "[1/9] Install Node.js using nvm" -Emoji "📦" -Color "Green"
-# nvm-windows accepts the 'lts' and 'latest' aliases directly (for both install and use),
-# which is far more robust than scraping the 'nvm list available' table layout.
-if (-not (Get-Command nvm -ErrorAction SilentlyContinue)) {
-  Add-StepWarning -Item 'Node.js' -Message "nvm not found on PATH (verify winget CoreyButler.NVMforWindows succeeded / open a new shell); skipping Node.js install."
-} else {
-  # Wrap direct calls so a nonzero/failed nvm never aborts the script.
-  try { nvm install lts;    $ltsOk    = ($LASTEXITCODE -eq 0) } catch { $ltsOk = $false }
-  try { nvm install latest; $latestOk = ($LASTEXITCODE -eq 0) } catch { $latestOk = $false }
-  # Activate the latest (Current) build; fall back to LTS.
-  if ($latestOk) { nvm use latest } elseif ($ltsOk) { nvm use lts }
-  if ($ltsOk -or $latestOk) {
-    Show-Success -Message "Node.js installation completed."
-  } else {
-    Add-StepWarning -Item 'Node.js' -Message "nvm install did not complete cleanly."
-  }
+function Install-NodeJsWithNvmArm64 {
+    $hostArchitecture = Get-HostCpuArchitecture
+    Show-Info -Message "Detected host CPU architecture: $hostArchitecture" -Emoji "🧭"
+    $script:WslcContext = $null
+    try {
+    if (-not (Initialize-WslcContext)) {
+        throw 'The verified same-SID Medium-integrity gsudo bridge is unavailable; NVM was not run from the elevated session.'
+    }
+    $neutralWorkingDirectory = $env:SystemRoot
+    if (-not (Test-NoNvmPinInAncestors -Path $neutralWorkingDirectory)) {
+        throw "A .nvmrc or .node-version file was found in '$neutralWorkingDirectory' or one of its ancestors."
+    }
+
+    $nvmPath = Ensure-NvmForWindowsAtMediumIntegrity `
+        -HostArchitecture $hostArchitecture `
+        -WorkingDirectory $neutralWorkingDirectory
+    $nvmArchitecture = Get-PeFileArchitecture -Path $nvmPath
+    if ($hostArchitecture -eq 'ARM64' -and $nvmArchitecture -ne 'ARM64') {
+        throw "NVM for Windows at '$nvmPath' is $nvmArchitecture, not ARM64; rerun Step 3."
+    }
+    $nvmVersionText = (Invoke-StandardUserCli -Executable $nvmPath `
+        -ArgumentList @('version') -WorkingDirectory $neutralWorkingDirectory).Trim()
+    $nvmVersion = $null
+    if ($nvmVersionText -notmatch 'v?(?<version>\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?)' -or
+        -not [version]::TryParse(($Matches['version'] -replace '-.*$', ''), [ref]$nvmVersion) -or
+        $nvmVersion -lt [version]'2.0.0') {
+        throw "NVM for Windows v2 is required, but 'nvm version' returned '$nvmVersionText'; rerun Step 3."
+    }
+
+    $releaseVersions = Get-NvmReleaseVersions -NvmPath $nvmPath `
+        -WorkingDirectory $neutralWorkingDirectory
+    $ltsVersion = $releaseVersions.Lts
+    $latestVersion = $releaseVersions.Current
+    $installedVersions = [Collections.Generic.List[string]]::new()
+    foreach ($version in @($ltsVersion, $latestVersion) | Select-Object -Unique) {
+        try {
+            [void](Invoke-StandardUserCli -Executable $nvmPath `
+                -ArgumentList @('install', $version) `
+                -WorkingDirectory $neutralWorkingDirectory -TimeoutSeconds 1200)
+            $installedVersions.Add($version)
+        } catch {
+            Add-StepWarning -Item 'Node.js' -Status 'manual_action_required' `
+                -Message "Node.js $version install did not complete: $($_.Exception.Message)"
+        }
+    }
+    if ($installedVersions.Count -eq 0) {
+        throw 'Neither the requested Node.js LTS nor Current version installed successfully.'
+    }
+
+    $nvmEnvironment = (Invoke-StandardUserCli -Executable $nvmPath `
+        -ArgumentList @('env', '--json') `
+        -WorkingDirectory $neutralWorkingDirectory) | ConvertFrom-Json -ErrorAction Stop
+    $versionRoot = [string]$nvmEnvironment.operations.version_root
+    if ([string]::IsNullOrWhiteSpace($versionRoot) -or
+        -not [IO.Path]::IsPathFullyQualified($versionRoot)) {
+        throw "NVM v2 did not report a valid operations.version_root: '$versionRoot'."
+    }
+    $versionRoot = [IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($versionRoot))
+    $expectedNodeShim = Join-Path (Split-Path -Parent $versionRoot) '.shim\node.exe'
+    if (-not (Test-Path -LiteralPath $expectedNodeShim -PathType Leaf)) {
+        throw "NVM v2 node shim was not found at '$expectedNodeShim'."
+    }
+    $verifiedVersions = [Collections.Generic.List[string]]::new()
+
+    foreach ($version in $installedVersions) {
+        try {
+            $nodeDirectory = Join-Path $versionRoot ("v$version")
+            $nodeExe = Join-Path $nodeDirectory 'node.exe'
+            if (-not (Test-Path -LiteralPath $nodeExe -PathType Leaf)) {
+                throw "NVM reported Node.js $version but '$nodeExe' is missing."
+            }
+            $reportedVersion = (Invoke-StandardUserCli -Executable $nodeExe `
+                -ArgumentList @('-p', 'process.versions.node') `
+                -WorkingDirectory $neutralWorkingDirectory).Trim()
+            if ($reportedVersion -ne $version) {
+                throw "Node.js directory '$nodeDirectory' reports process.versions.node='$reportedVersion', expected '$version'."
+            }
+            $nodeArchitecture = Get-PeFileArchitecture -Path $nodeExe
+            if ($hostArchitecture -eq 'ARM64' -and $nodeArchitecture -ne 'ARM64') {
+                if ($nodeArchitecture -ne 'X64') {
+                    throw "Node.js $version is '$nodeArchitecture'; only a verified X64 build may be replaced with ARM64."
+                }
+
+                [void](Invoke-StandardUserCli -Executable $nvmPath `
+                    -ArgumentList @('use', $version) -WorkingDirectory $neutralWorkingDirectory)
+                Show-Info -Message "Node.js $version at '$nodeExe' is $nodeArchitecture; forcing a native ARM64 reinstall. Existing global npm packages in that x64 version directory are replaced." -Emoji "🔄"
+                [void](Invoke-StandardUserCli -Executable $nvmPath `
+                    -ArgumentList @('install', $version, '--force') `
+                    -WorkingDirectory $neutralWorkingDirectory -TimeoutSeconds 1200)
+                if ((Get-PeFileArchitecture -Path $nodeExe) -ne 'ARM64') {
+                    throw "Node.js $version remained $nodeArchitecture after NVM v2 --force."
+                }
+                $reportedVersion = (Invoke-StandardUserCli -Executable $nodeExe `
+                    -ArgumentList @('-p', 'process.versions.node') `
+                    -WorkingDirectory $neutralWorkingDirectory).Trim()
+                if ($reportedVersion -ne $version) {
+                    throw "Reinstalled Node.js at '$nodeDirectory' reports process.versions.node='$reportedVersion', expected '$version'."
+                }
+            }
+            $verifiedVersions.Add($version)
+        } catch {
+            Add-StepWarning -Item 'Node.js' -Status 'manual_action_required' `
+                -Message "Node.js $version did not verify: $($_.Exception.Message)"
+        }
+    }
+
+    $activeVersion = if ($verifiedVersions -contains $latestVersion) {
+        $latestVersion
+    } elseif ($verifiedVersions -contains $ltsVersion) {
+        $ltsVersion
+    } else {
+        throw 'Neither the installed LTS nor Current Node.js version passed version and architecture verification.'
+    }
+    [void](Invoke-StandardUserCli -Executable $nvmPath `
+        -ArgumentList @('use', $activeVersion) `
+        -WorkingDirectory $neutralWorkingDirectory)
+    $runtime = Get-StandardUserNodeRuntime -ExpectedShimPath $expectedNodeShim `
+        -WorkingDirectory $neutralWorkingDirectory
+    if ($runtime.version -ne "v$activeVersion") {
+        throw "PATH resolved Node.js $($runtime.version), expected v$activeVersion."
+    }
+    if ($hostArchitecture -eq 'ARM64' -and $runtime.arch -ne 'arm64') {
+        throw "Node.js $activeVersion reports process.arch='$($runtime.arch)', expected 'arm64'."
+    }
+
+    $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' +
+        [Environment]::GetEnvironmentVariable('Path', 'User')
+        Show-Success -Message "Node.js LTS $ltsVersion and Current $latestVersion were processed; PATH resolves $($runtime.Source) running v$activeVersion/$($runtime.arch)."
+    } catch {
+        Add-StepWarning -Item 'Node.js' -Status 'manual_action_required' `
+            -Message "NVM/Node.js setup failed safely: $($_.Exception.Message)"
+    } finally {
+        if ($null -ne $script:WslcContext) {
+            Remove-WslcProtectedGsudoCopy $script:WslcContext.Copy
+        }
+        $script:WslcContext = $null
+    }
 }
+Install-NodeJsWithNvmArm64
 
 # [2/9] Warm the current user's GPG signing key after logon
 Show-Section -Message "[2/9] Unlock GPG signing key after logon" -Emoji "🔑" -Color "Green"
@@ -576,7 +1382,9 @@ try {
     if (-not (Test-Path -LiteralPath $powerShellPath -PathType Leaf)) {
         throw "PowerShell 7 executable was not found at '$powerShellPath'."
     }
-    $configuredGpgProgram = (& git config --global --get gpg.program 2>$null | Out-String).Trim()
+    $trustedGitPath = Get-TrustedGitExecutable
+    $configuredGpgProgram = (& $trustedGitPath config --global --get gpg.program 2>$null |
+        Out-String).Trim()
     if ($LASTEXITCODE -ne 0 -or -not [IO.Path]::IsPathFullyQualified($configuredGpgProgram) -or
         -not (Test-Path -LiteralPath $configuredGpgProgram -PathType Leaf)) {
         throw 'The global Git gpg.program is missing or invalid. Re-run Step 3 before Step 4.'
@@ -689,39 +1497,6 @@ netsh int ipv4 add excludedportrange protocol=tcp numberofports=1 startport=8080
 netsh int ipv4 add excludedportrange protocol=tcp numberofports=1 startport=8888
 Show-Success -Message "Ports excluded from Windows NAT."
 
-function Invoke-WslcProcess {
-    param([string]$Executable, [string[]]$ArgumentList, [int]$TimeoutSeconds = 30)
-    $ErrorActionPreference = 'Stop'
-    $process = $null
-    try {
-        $start = [Diagnostics.ProcessStartInfo]::new()
-        $start.FileName = $Executable
-        $start.UseShellExecute = $false
-        $start.CreateNoWindow = $true
-        $start.WorkingDirectory = [Environment]::GetFolderPath('UserProfile')
-        $start.RedirectStandardInput = $true
-        $start.RedirectStandardOutput = $true
-        $start.RedirectStandardError = $true
-        foreach ($argument in $ArgumentList) { $start.ArgumentList.Add($argument) }
-        $process = [Diagnostics.Process]::new()
-        $process.StartInfo = $start
-        if (-not $process.Start()) { throw 'WSLc CLI could not start.' }
-        $process.StandardInput.Close()
-        $stdout = $process.StandardOutput.ReadToEndAsync()
-        $stderr = $process.StandardError.ReadToEndAsync()
-        if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
-            $process.Kill()
-            return [pscustomobject]@{ ExitCode = -1; StdOut = ''; StdErr = 'CLI timeout; backend completion is unknown. Do not blindly retry mutations.' }
-        }
-        if (-not $stdout.Wait(5000) -or -not $stderr.Wait(5000)) { throw 'CLI output timed out.' }
-        return [pscustomobject]@{ ExitCode = $process.ExitCode; StdOut = $stdout.Result; StdErr = $stderr.Result }
-    } catch {
-        return [pscustomobject]@{ ExitCode = -1; StdOut = ''; StdErr = 'CLI invocation failed.' }
-    } finally {
-        if ($null -ne $process) { $process.Dispose() }
-    }
-}
-
 function Test-WslcMicrosoftBinary {
     param([string]$Path)
     $ErrorActionPreference = 'Stop'
@@ -765,157 +1540,6 @@ function Get-WslcExecutable {
         Add-StepWarning -Item 'WSLc.Prerequisite' -Status 'manual_action_required' -Message $_.Exception.Message
         return $null
     }
-}
-
-function Test-WslcProtectedPath {
-    param([string]$Path)
-    $ErrorActionPreference = 'Stop'
-    try {
-        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
-        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
-        $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
-        $trusted = @('S-1-5-32-544', 'S-1-5-18')
-        if (-not $acl.AreAccessRulesProtected -or $trusted -notcontains $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) { return $false }
-        $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
-        if ($rules.Count -ne 2) { return $false }
-        foreach ($sid in $trusted) {
-            $rule = @($rules | Where-Object { $_.IdentityReference.Value -eq $sid -and $_.AccessControlType -eq 'Allow' -and $_.FileSystemRights -eq [Security.AccessControl.FileSystemRights]::FullControl })
-            if ($rule.Count -ne 1) { return $false }
-        }
-        return $true
-    } catch { return $false }
-}
-
-function Test-WslcGsudoCopy {
-    param([string]$Directory, [string]$Executable)
-    $ErrorActionPreference = 'Stop'
-    try {
-        if (-not (Test-WslcProtectedPath $Directory) -or -not (Test-WslcProtectedPath $Executable)) { return $false }
-        $signature = Get-AuthenticodeSignature -LiteralPath $Executable -ErrorAction Stop
-        $certificate = $signature.SignerCertificate
-        $info = (Get-Item -LiteralPath $Executable -ErrorAction Stop).VersionInfo
-        $version = $null
-        return ($signature.Status -eq 'Valid' -and $null -ne $certificate -and
-            $certificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -ceq 'Gerardo Grignoli' -and
-            $certificate.Subject -match '(^|,\s*)CN=Gerardo Grignoli(,|$)' -and
-            $certificate.Subject -match '(^|,\s*)O=Gerardo Grignoli(,|$)' -and
-            [version]::TryParse($info.FileVersion, [ref]$version) -and $version -ge [version]'2.6.1')
-    } catch { return $false }
-}
-
-function Remove-WslcProtectedGsudoCopy {
-    param($Copy)
-    $ErrorActionPreference = 'Stop'
-    try {
-        if ($null -eq $Copy -or $Copy -isnot [pscustomobject] -or $Copy.Directory -isnot [string] -or $Copy.Executable -isnot [string]) { return }
-        $root = [Environment]::GetFolderPath('CommonApplicationData')
-        if ((Split-Path $Copy.Directory -Parent) -cne $root -or
-            (Split-Path $Copy.Directory -Leaf) -notmatch '^CiEnvironmentWslc-[a-f0-9]{32}$' -or
-            $Copy.Executable -cne (Join-Path $Copy.Directory 'gsudo.exe')) { throw 'Refusing unexpected staging cleanup path.' }
-        if (Test-Path -LiteralPath $Copy.Executable -ErrorAction Stop) { Remove-Item -LiteralPath $Copy.Executable -Force -ErrorAction Stop }
-        if (Test-Path -LiteralPath $Copy.Directory -ErrorAction Stop) { Remove-Item -LiteralPath $Copy.Directory -Force -ErrorAction Stop }
-        if ((Test-Path -LiteralPath $Copy.Executable -ErrorAction Stop) -or (Test-Path -LiteralPath $Copy.Directory -ErrorAction Stop)) { throw 'Staging still exists.' }
-    } catch { Write-Warning 'Could not remove this invocation''s protected WSLc staging copy.' }
-}
-
-function New-WslcProtectedGsudoCopy {
-    param([string]$SourcePath)
-    $ErrorActionPreference = 'Stop'
-    $copy = $null
-    $accepted = $false
-    try {
-        if ([string]::IsNullOrWhiteSpace($SourcePath) -or $SourcePath.StartsWith('\\') -or -not [IO.Path]::IsPathRooted($SourcePath)) { throw 'No local gsudo source.' }
-        $source = Get-Item -LiteralPath $SourcePath -Force -ErrorAction Stop
-        if ($source.PSIsContainer -or $source.Name -ine 'gsudo.exe' -or ($source.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid gsudo source.' }
-        $parent = Get-Item -LiteralPath $source.DirectoryName -Force -ErrorAction Stop
-        if ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-            if ($parent.Name -ine 'Current' -or @($parent.Target).Count -ne 1) { throw 'Unknown gsudo redirect.' }
-            $target = [string]$parent.Target
-            if (-not [IO.Path]::IsPathRooted($target)) { $target = Join-Path $parent.Parent.FullName $target }
-            $SourcePath = Join-Path ([IO.Path]::GetFullPath($target)) 'gsudo.exe'
-        }
-        $SourcePath = [IO.Path]::GetFullPath($SourcePath)
-        if ($SourcePath.StartsWith('\\')) { throw 'UNC source is not allowed.' }
-        $current = $SourcePath
-        while ($current) {
-            if ((Get-Item -LiteralPath $current -Force -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected source redirect.' }
-            if ($current -eq [IO.Path]::GetPathRoot($current)) { break }
-            $current = Split-Path $current -Parent
-        }
-        $programData = [Environment]::GetFolderPath('CommonApplicationData')
-        if ($env:ProgramData -cne $programData -or (Get-Item -LiteralPath $programData -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Untrusted staging root.' }
-        $directory = New-ProtectedInstallerDirectory -Prefix 'CiEnvironmentWslc'
-        $copy = [pscustomobject]@{ Directory = $directory; Executable = (Join-Path $directory 'gsudo.exe') }
-        if ($directory -isnot [string] -or -not (Test-WslcProtectedPath $directory)) { throw 'Unsafe staging directory.' }
-        $file = New-ProtectedInstallerFile -Directory $directory -Name 'gsudo.exe'
-        if ($file -cne $copy.Executable -or -not (Test-WslcProtectedPath $file)) { throw 'Unsafe staging file.' }
-        [IO.File]::WriteAllBytes($file, [IO.File]::ReadAllBytes($SourcePath))
-        if (-not (Test-WslcGsudoCopy -Directory $directory -Executable $file)) { throw 'Protected gsudo publisher, version or ACL verification failed.' }
-        $accepted = $true
-        return $copy
-    } catch {
-        Write-Warning 'No verified protected gsudo copy; WSLc operations skipped.'
-        return $null
-    } finally {
-        if (-not $accepted -and $null -ne $copy) { Remove-WslcProtectedGsudoCopy $copy }
-    }
-}
-
-function Get-WslcIdentity {
-    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-    [pscustomobject]@{
-        Sid = $identity.User.Value
-        IsAdministrator = ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-    }
-}
-
-function Initialize-WslcContext {
-    $ErrorActionPreference = 'Stop'
-    $script:WslcContext = $null
-    $copy = $null
-    try {
-        $identity = Get-WslcIdentity
-        if ($identity.IsAdministrator) {
-            $source = (Get-Command gsudo.exe -CommandType Application -ErrorAction Stop).Source
-            $copy = New-WslcProtectedGsudoCopy -SourcePath $source
-            if ($null -eq $copy -or $copy -isnot [pscustomobject] -or
-                $copy.Directory -isnot [string] -or $copy.Executable -isnot [string] -or
-                [string]::IsNullOrWhiteSpace($copy.Directory) -or [string]::IsNullOrWhiteSpace($copy.Executable)) { return $false }
-        }
-        $probe = '$i=[Security.Principal.WindowsIdentity]::GetCurrent();[pscustomobject]@{Sid=$i.User.Value;IsAdministrator=([Security.Principal.WindowsPrincipal]::new($i)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)}|ConvertTo-Json -Compress'
-        $exe = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
-        $arguments = @('-NoProfile','-NonInteractive','-EncodedCommand',[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($probe)))
-        if ($identity.IsAdministrator) {
-            $arguments = @('--integrity','Medium','--direct','--loglevel','None',$exe) + $arguments
-            $exe = $copy.Executable
-        }
-        $result = Invoke-WslcProcess -Executable $exe -ArgumentList $arguments -TimeoutSeconds 30
-        if ($result.ExitCode -ne 0) { throw 'Identity probe failed.' }
-        $observed = $result.StdOut | ConvertFrom-Json -ErrorAction Stop
-        if ($observed -isnot [pscustomobject] -or $observed.Sid -cne $identity.Sid -or
-            $observed.IsAdministrator -isnot [bool] -or $observed.IsAdministrator) { throw 'Identity probe did not confirm the same standard user.' }
-        $script:WslcContext = [pscustomobject]@{ Copy = $copy }
-        return $true
-    } catch {
-        Write-Warning 'Could not verify the standard-user WSLc context; no runtime operations performed.'
-        return $false
-    } finally {
-        if ($null -eq $script:WslcContext -and $null -ne $copy) { Remove-WslcProtectedGsudoCopy $copy }
-    }
-}
-
-function Invoke-WslcCommand {
-    param([string]$Executable, [string[]]$ArgumentList, [int]$TimeoutSeconds = 30)
-    $ErrorActionPreference = 'Stop'
-    try {
-        if ($null -eq $script:WslcContext) { throw 'No verified standard-user WSLc context.' }
-        if ($null -ne $script:WslcContext.Copy) {
-            $copy = $script:WslcContext.Copy
-            $ArgumentList = @('--integrity','Medium','--direct','--loglevel','None',$Executable) + $ArgumentList
-            $Executable = $copy.Executable
-        }
-        return Invoke-WslcProcess -Executable $Executable -ArgumentList $ArgumentList -TimeoutSeconds $TimeoutSeconds
-    } catch { return [pscustomobject]@{ ExitCode = -1; StdOut = ''; StdErr = 'No verified WSLc context.' } }
 }
 
 function ConvertFrom-WslcContainerList {
@@ -1307,6 +1931,7 @@ Disable-StartupApp -Label 'Edge auto-launch' -RunPattern '^MicrosoftEdgeAutoLaun
 Disable-StartupApp -Label 'LINE'             -RunName 'Line' -ExpectExe 'LineLauncher.exe' -ExpectPathLike '*\LINE\bin\*'
 # Thin-and-light laptops only:
 if (-not $isPowerfulPc) {
+    # ARM64 Store ShareX uses an MSIX startup task instead of this classic .lnk entry.
     Disable-StartupApp -Label 'ShareX'                    -StartupFolderName 'ShareX.lnk' -ExpectExe 'ShareX.exe'
     Disable-StartupApp -Label 'Microsoft Teams'           -RunName 'Teams'                -ExpectExe 'ms-teams.exe'
     Disable-StartupApp -Label 'OneDrive (Run entry only)' -RunName 'OneDrive'             -ExpectExe 'OneDrive.exe'
