@@ -621,90 +621,90 @@ if ($chocoAvailable) {
 #
 # The patched copy runs in a CHILD PowerShell process so upstream's
 # `exit 0` / `exit 1` cannot terminate this parent script.
-Show-Section -Message "Install Logi Options+ (mini)" -Emoji "🖱" -Color "Cyan"
-$logiDirectory = $null
-$logiPatchPath = $null
-try {
-    $logiSrcUrl = 'https://raw.githubusercontent.com/Qetesh/logi-options-plus-mini/c286c18b0e23930bf1fccf26d4f1ba0b03948d30/logi-options-plus-mini.ps1'
-    $logiExpectedHash = 'B97275C14536F2365BB96295376F1B247B62D85F990CFCECB524BE09A48034F3'
-    $logiDirectory = New-ProtectedInstallerDirectory -Prefix 'CiEnvironmentLogi'
-    $logiSourcePath = New-ProtectedInstallerFile -Directory $logiDirectory -Name 'logi-options-plus-mini.source.ps1'
-    $logiPatchPath = New-ProtectedInstallerFile -Directory $logiDirectory -Name 'logi-options-plus-mini.patched.ps1'
-    $logiInstallerPath = New-ProtectedInstallerFile -Directory $logiDirectory -Name 'logioptionsplus_installer.exe'
-    Show-Info -Message "Fetching upstream wrapper from $logiSrcUrl" -Emoji "⬇"
-    Invoke-WebRequest -Uri $logiSrcUrl -OutFile $logiSourcePath -UseBasicParsing -ErrorAction Stop
-    $logiActualHash = (Get-FileHash -LiteralPath $logiSourcePath -Algorithm SHA256).Hash
-    if ($logiActualHash -ne $logiExpectedHash) {
-        throw "Pinned Logi wrapper SHA-256 mismatch (expected $logiExpectedHash, got $logiActualHash)."
-    }
-    $logiPatched = Get-Content -LiteralPath $logiSourcePath -Raw -Encoding UTF8 -ErrorAction Stop
+# Show-Section -Message "Install Logi Options+ (mini)" -Emoji "🖱" -Color "Cyan"
+# $logiDirectory = $null
+# $logiPatchPath = $null
+# try {
+#     $logiSrcUrl = 'https://raw.githubusercontent.com/Qetesh/logi-options-plus-mini/c286c18b0e23930bf1fccf26d4f1ba0b03948d30/logi-options-plus-mini.ps1'
+#     $logiExpectedHash = 'B97275C14536F2365BB96295376F1B247B62D85F990CFCECB524BE09A48034F3'
+#     $logiDirectory = New-ProtectedInstallerDirectory -Prefix 'CiEnvironmentLogi'
+#     $logiSourcePath = New-ProtectedInstallerFile -Directory $logiDirectory -Name 'logi-options-plus-mini.source.ps1'
+#     $logiPatchPath = New-ProtectedInstallerFile -Directory $logiDirectory -Name 'logi-options-plus-mini.patched.ps1'
+#     $logiInstallerPath = New-ProtectedInstallerFile -Directory $logiDirectory -Name 'logioptionsplus_installer.exe'
+#     Show-Info -Message "Fetching upstream wrapper from $logiSrcUrl" -Emoji "⬇"
+#     Invoke-WebRequest -Uri $logiSrcUrl -OutFile $logiSourcePath -UseBasicParsing -ErrorAction Stop
+#     $logiActualHash = (Get-FileHash -LiteralPath $logiSourcePath -Algorithm SHA256).Hash
+#     if ($logiActualHash -ne $logiExpectedHash) {
+#         throw "Pinned Logi wrapper SHA-256 mismatch (expected $logiExpectedHash, got $logiActualHash)."
+#     }
+#     $logiPatched = Get-Content -LiteralPath $logiSourcePath -Raw -Encoding UTF8 -ErrorAction Stop
 
-    $pattern = '(?m)^\s*\$selectedFeatures\s*=\s*Read-Host[^\r\n]*'
-    if ([regex]::Matches($logiPatched, $pattern).Count -ne 1) { throw 'Pinned Logi wrapper selectedFeatures patch point did not match exactly once.' }
-    $logiPatched = $logiPatched -replace $pattern, '$$selectedFeatures = "0 3 4 5 6"  # Ci.Environment: Quiet/SSO/Update/DFU/Backlight'
+#     $pattern = '(?m)^\s*\$selectedFeatures\s*=\s*Read-Host[^\r\n]*'
+#     if ([regex]::Matches($logiPatched, $pattern).Count -ne 1) { throw 'Pinned Logi wrapper selectedFeatures patch point did not match exactly once.' }
+#     $logiPatched = $logiPatched -replace $pattern, '$$selectedFeatures = "0 3 4 5 6"  # Ci.Environment: Quiet/SSO/Update/DFU/Backlight'
 
-    $pattern = '(?m)^\s*\$confirm\s*=\s*Read-Host[^\r\n]*'
-    if ([regex]::Matches($logiPatched, $pattern).Count -ne 1) { throw 'Pinned Logi wrapper confirmation patch point did not match exactly once.' }
-    $logiPatched = $logiPatched -replace $pattern, '$$confirm = "y"  # Ci.Environment: auto-confirm'
+#     $pattern = '(?m)^\s*\$confirm\s*=\s*Read-Host[^\r\n]*'
+#     if ([regex]::Matches($logiPatched, $pattern).Count -ne 1) { throw 'Pinned Logi wrapper confirmation patch point did not match exactly once.' }
+#     $logiPatched = $logiPatched -replace $pattern, '$$confirm = "y"  # Ci.Environment: auto-confirm'
 
-    $pattern = '\[void\]\[System\.Console\]::ReadKey\(\$true\)'
-    if ([regex]::Matches($logiPatched, $pattern).Count -ne 2) { throw 'Pinned Logi wrapper ReadKey patch points did not match exactly twice.' }
-    $logiPatched = $logiPatched -replace $pattern, '<# Ci.Environment: skip readkey #>'
+#     $pattern = '\[void\]\[System\.Console\]::ReadKey\(\$true\)'
+#     if ([regex]::Matches($logiPatched, $pattern).Count -ne 2) { throw 'Pinned Logi wrapper ReadKey patch points did not match exactly twice.' }
+#     $logiPatched = $logiPatched -replace $pattern, '<# Ci.Environment: skip readkey #>'
 
-    $pattern = '(?ms)Write-Host\s+"\$\(Get-Date\)\s*\|\s*Detecting region.*?\}\s*catch\s*\{[^}]*\}'
-    if ([regex]::Matches($logiPatched, $pattern).Count -ne 1) { throw 'Pinned Logi wrapper region patch point did not match exactly once.' }
-    $logiPatched = $logiPatched -replace $pattern, '$$selectedDownloadUrl = $$downloadUrl  # Ci.Environment: force English / international URL'
+#     $pattern = '(?ms)Write-Host\s+"\$\(Get-Date\)\s*\|\s*Detecting region.*?\}\s*catch\s*\{[^}]*\}'
+#     if ([regex]::Matches($logiPatched, $pattern).Count -ne 1) { throw 'Pinned Logi wrapper region patch point did not match exactly once.' }
+#     $logiPatched = $logiPatched -replace $pattern, '$$selectedDownloadUrl = $$downloadUrl  # Ci.Environment: force English / international URL'
 
-    $pattern = '(?m)^\$downloadPath\s*=.*$'
-    if ([regex]::Matches($logiPatched, $pattern).Count -ne 1) { throw 'Pinned Logi wrapper downloadPath patch point did not match exactly once.' }
-    $downloadPathLine = "`$downloadPath = '$($logiInstallerPath.Replace("'", "''"))'"
-    $logiPatched = [regex]::Replace(
-        $logiPatched,
-        $pattern,
-        [Text.RegularExpressions.MatchEvaluator]{ param($match) $downloadPathLine }
-    )
+#     $pattern = '(?m)^\$downloadPath\s*=.*$'
+#     if ([regex]::Matches($logiPatched, $pattern).Count -ne 1) { throw 'Pinned Logi wrapper downloadPath patch point did not match exactly once.' }
+#     $downloadPathLine = "`$downloadPath = '$($logiInstallerPath.Replace("'", "''"))'"
+#     $logiPatched = [regex]::Replace(
+#         $logiPatched,
+#         $pattern,
+#         [Text.RegularExpressions.MatchEvaluator]{ param($match) $downloadPathLine }
+#     )
 
-    $pattern = '(?m)^Invoke-WebRequest\s+-Uri\s+\$selectedDownloadUrl\s+-OutFile\s+\$downloadPath\s*$'
-    if ([regex]::Matches($logiPatched, $pattern).Count -ne 1) { throw 'Pinned Logi wrapper download patch point did not match exactly once.' }
-    $verifiedDownloadBlock = @'
-$selectedUri = [uri]$selectedDownloadUrl
-if ($selectedUri.Scheme -ne 'https' -or $selectedUri.Host -notin @('download01.logi.com', 'download.logitech.com.cn')) {
-    throw "Unexpected Logi installer URL: $selectedDownloadUrl"
-}
-Invoke-WebRequest -Uri $selectedDownloadUrl -OutFile $downloadPath -ErrorAction Stop
-$downloadSignature = Get-AuthenticodeSignature -LiteralPath $downloadPath
-if ($downloadSignature.Status -ne 'Valid' -or $downloadSignature.SignerCertificate.Subject -notmatch 'Logitech') {
-    throw "Logi installer signature verification failed: $($downloadSignature.Status), $($downloadSignature.SignerCertificate.Subject)"
-}
-'@
-    $logiPatched = [regex]::Replace(
-        $logiPatched,
-        $pattern,
-        [Text.RegularExpressions.MatchEvaluator]{ param($match) $verifiedDownloadBlock }
-    )
-    if ($logiPatched -match '\$env:TEMP\\\$installerName') { throw 'Patched Logi wrapper still references the user-writable TEMP installer path.' }
-    Set-Content -LiteralPath $logiPatchPath -Value $logiPatched -Encoding UTF8 -ErrorAction Stop
-    Show-Info -Message "Running patched upstream script in a child PowerShell process..." -Emoji "🚀"
-    $windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $logiProc = Start-Process -FilePath $windowsPowerShell `
-        -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $logiPatchPath) `
-        -Wait -PassThru -NoNewWindow -ErrorAction Stop
-    if ($logiProc.ExitCode -eq 0) {
-        Show-Success -Message "Logi Options+ install completed via upstream wrapper."
-    } else {
-        Add-StepWarning -Item 'Logi.OptionsPlus' -Message "Upstream Logi Options+ script exited with code $($logiProc.ExitCode)."
-    }
-} catch {
-    Add-StepWarning -Item 'Logi.OptionsPlus' -Message "Failed to install Logi Options+: $($_.Exception.Message)"
-} finally {
-    try {
-        if ($logiDirectory -and (Test-Path -LiteralPath $logiDirectory)) {
-            Remove-Item -LiteralPath $logiDirectory -Recurse -Force -ErrorAction Stop
-        }
-    } catch {
-        Show-Warning -Message "Could not remove protected Logi installer directory at ${logiDirectory}: $($_.Exception.Message)"
-    }
-}
+#     $pattern = '(?m)^Invoke-WebRequest\s+-Uri\s+\$selectedDownloadUrl\s+-OutFile\s+\$downloadPath\s*$'
+#     if ([regex]::Matches($logiPatched, $pattern).Count -ne 1) { throw 'Pinned Logi wrapper download patch point did not match exactly once.' }
+#     $verifiedDownloadBlock = @'
+# $selectedUri = [uri]$selectedDownloadUrl
+# if ($selectedUri.Scheme -ne 'https' -or $selectedUri.Host -notin @('download01.logi.com', 'download.logitech.com.cn')) {
+#     throw "Unexpected Logi installer URL: $selectedDownloadUrl"
+# }
+# Invoke-WebRequest -Uri $selectedDownloadUrl -OutFile $downloadPath -ErrorAction Stop
+# $downloadSignature = Get-AuthenticodeSignature -LiteralPath $downloadPath
+# if ($downloadSignature.Status -ne 'Valid' -or $downloadSignature.SignerCertificate.Subject -notmatch 'Logitech') {
+#     throw "Logi installer signature verification failed: $($downloadSignature.Status), $($downloadSignature.SignerCertificate.Subject)"
+# }
+# '@
+#     $logiPatched = [regex]::Replace(
+#         $logiPatched,
+#         $pattern,
+#         [Text.RegularExpressions.MatchEvaluator]{ param($match) $verifiedDownloadBlock }
+#     )
+#     if ($logiPatched -match '\$env:TEMP\\\$installerName') { throw 'Patched Logi wrapper still references the user-writable TEMP installer path.' }
+#     Set-Content -LiteralPath $logiPatchPath -Value $logiPatched -Encoding UTF8 -ErrorAction Stop
+#     Show-Info -Message "Running patched upstream script in a child PowerShell process..." -Emoji "🚀"
+#     $windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+#     $logiProc = Start-Process -FilePath $windowsPowerShell `
+#         -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $logiPatchPath) `
+#         -Wait -PassThru -NoNewWindow -ErrorAction Stop
+#     if ($logiProc.ExitCode -eq 0) {
+#         Show-Success -Message "Logi Options+ install completed via upstream wrapper."
+#     } else {
+#         Add-StepWarning -Item 'Logi.OptionsPlus' -Message "Upstream Logi Options+ script exited with code $($logiProc.ExitCode)."
+#     }
+# } catch {
+#     Add-StepWarning -Item 'Logi.OptionsPlus' -Message "Failed to install Logi Options+: $($_.Exception.Message)"
+# } finally {
+#     try {
+#         if ($logiDirectory -and (Test-Path -LiteralPath $logiDirectory)) {
+#             Remove-Item -LiteralPath $logiDirectory -Recurse -Force -ErrorAction Stop
+#         }
+#     } catch {
+#         Show-Warning -Message "Could not remove protected Logi installer directory at ${logiDirectory}: $($_.Exception.Message)"
+#     }
+# }
 
 # -------------------------
 # Install Epson L3550 Genuine Printer Driver
