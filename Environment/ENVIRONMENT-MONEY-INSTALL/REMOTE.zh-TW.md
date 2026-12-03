@@ -6,7 +6,7 @@
 
 ## 安裝
 
-請先執行步驟 3 安裝 herdr。請以登入桌面的同一帳號開啟具系統管理員權限的 PowerShell 7，然後執行步驟 6。在 `MONEY-PC` 與 `MONEY-LP3` 上，請先連上家中 LAN；受管防火牆規則只套用於 Private/Domain 網路。
+請先執行步驟 3 安裝 herdr 並建立 `C:\Source\Repos`。請以登入桌面的同一帳號開啟具系統管理員權限的 PowerShell 7，然後執行步驟 6。每台 Windows 主機都會安裝 Moshi Hook，即使略過選擇性的 SSH/VPN 設定。在 `MONEY-PC` 與 `MONEY-LP3` 上，請先連上家中 LAN；受管防火牆規則只套用於 Private/Domain 網路。
 
 [開啟 `06.REMOTE.ps1`](./06.REMOTE.ps1)
 
@@ -16,7 +16,7 @@ iex (Invoke-RestMethod 'https://raw.githubusercontent.com/lettucebo/Ci.Environme
 
 ## `Install-All.ps1` kickoff 輸入
 
-在**用戶端**電腦，kickoff 只在執行步驟前收集輸入。任一 VPN profile 缺少時，會詢問 VPN server FQDN/IP 與 L2TP/IPsec PSK；在 server 提示直接按 Enter 可沿用既有 `MONEY` 的 server。`MONEY-LAN` 可以使用不同的 server 名稱，不會修改 `MONEY`。接著詢問尚未設定的 `MONEY-PC` 與 `MONEY-LP3` LAN IP，並在有提供 host IP 時詢問 SSH 使用者；可留空略過某台 host。提問沒有 timeout。第一次連線 VPN 時由 Windows 詢問帳密，設定腳本不處理或記錄帳密；其餘步驟無人值守。在兩台 host 上，kickoff 略過用戶端提問；若 Moshi 尚未配對，會額外詢問一次 pairing token（按 Enter 可稍後手動配對）。步驟 6 設定遠端存取，並以步驟 3 安裝的 herdr 為前提。
+在**用戶端**電腦，kickoff 只在執行步驟前收集輸入。任一 VPN profile 缺少時，會詢問 VPN server FQDN/IP 與 L2TP/IPsec PSK；在 server 提示直接按 Enter 可沿用既有 `MONEY` 的 server。`MONEY-LAN` 可以使用不同的 server 名稱，不會修改 `MONEY`。接著詢問尚未設定的 `MONEY-PC` 與 `MONEY-LP3` LAN IP，並在有提供 host IP 時詢問 SSH 使用者；可留空略過某台 host。提問沒有 timeout。第一次連線 VPN 時由 Windows 詢問帳密，設定腳本不處理或記錄帳密；其餘步驟無人值守。在 `MONEY-PC` 與 `MONEY-LP3` 上，kickoff 會略過這些 VPN/SSH 用戶端提問。**每台尚未配對的 Windows 主機**會詢問一次 Moshi pairing token（按 Enter 可稍後手動配對）。
 
 ## VPN 與 SSH
 
@@ -30,19 +30,22 @@ server 與 `herdr server` 在使用者登入時啟動；使用 SSH 前，使用�
 
 ## Moshi Hook
 
-步驟 6 也會在兩台 host 安裝最新版 Moshi Hook，啟用 usage collection、always-on discovery、自動更新、所有 port 的 preview 掃描與 Git background fetch，並關閉巢狀 agent 與無 multiplexer 時的推播抑制。腳本會替已有設定根目錄的 agent 安裝 hooks、保留既有 hooks，不強制建立未使用的 agent 設定。只有 `MONEY-PC` 的 Files root 會設為 `C:\Source\Repos`；`MONEY-LP3` 保留既有 Files roots。設定會先寫入，再重啟 `MoshiHookServe` 使用者登入排程。這是背景 daemon，不是 Windows SCM service；桌面使用者需保持登入，主機需保持喚醒。沒有待處理核准時，Moshi Hook 會自動安裝更新並重新啟動。
+步驟 6 會在**每台 Windows 主機**安裝最新版 Moshi Hook，啟用 usage collection、host metrics、always-on discovery、自動更新、inline visuals、所有 port 的 preview 掃描與 Git background fetch，並關閉 mute-push、巢狀 agent 與無 multiplexer 時的推播抑制。腳本會替已有設定根目錄的 agent 安裝 hooks、保留既有 hooks，不強制建立未使用的 agent 設定。`C:\Source\Repos` 會附加到 Files root 清單而不取代既有值；若目錄不存在則回報 `manual_action_required`。已配對主機也會啟用並驗證 end-to-end encryption（E2EE），不輪替既有金鑰。設定先寫入，再重啟 `MoshiHookServe` 使用者登入排程。這是背景 daemon，不是 Windows SCM service；桌面使用者需保持登入，主機需保持喚醒。沒有待處理核准時，Moshi Hook 會自動安裝更新並重新啟動。此流程不安裝獨立原生 Moshi Desktop installer 或選用的 Moshi Skill。
 
-此原生 Windows 整合仍是 experimental POC。Chat View、回覆／核准、Usage providers、Files、Diff 與 Browser Preview 取決於已安裝的 agent、Windows 支援、provider 登入狀態及適用的 Moshi 訂閱；啟用設定不代表已實測所有功能。Browser Preview 另需已有執行中的 dev server，macOS-only 功能不會安裝。配對前請閱讀 [Moshi 資料隱私說明](https://getmoshi.app/docs/hooks#data-privacy)；agent 事件與 Usage 同步可能會傳送至 Moshi 服務。
+此原生 Windows 整合仍是 experimental POC。Chat View、回覆／核准、Usage providers、Files、Diff 與 Browser Preview 取決於已安裝的 agent、Windows 支援、provider 登入狀態及適用的 Moshi 訂閱；啟用設定不會解鎖 Pro，也不代表已實測所有功能。Browser Preview 另需已有執行中的 dev server，macOS-only 功能不會安裝。配對前請閱讀 [Moshi 資料隱私說明](https://getmoshi.app/docs/hooks#data-privacy)；agent 事件與 Usage 同步可能會傳送至 Moshi 服務。
 
-`Install-All` kickoff 只會在 host 尚未配對時詢問 pairing token；單獨執行步驟 6 時則在腳本開頭提問。暫存 token 會以 DPAPI 加密保存於 `C:\ProgramData\CiEnvironment`，步驟 6 使用後即刪除。若略過配對，請以登入桌面之同一帳號開啟一個**新的提權 PowerShell 7 視窗**，單獨重跑步驟 6，並在開頭輸入 pairing token；步驟 6 會完成配對並重啟 daemon。請以登入桌面之同一帳號開啟提權 PowerShell 執行步驟 6，因為 Moshi Hook 會安裝在該帳號的 profile。
+`Install-All` kickoff 會在每台尚未配對的 Windows 主機詢問 pairing token；單獨執行步驟 6 時則在腳本開頭提問。`Install-All` 交接的暫存 token 會以 DPAPI 加密保存於 `C:\ProgramData\CiEnvironment`，並由 orchestrated Step 6 使用後刪除。若略過配對或配對失敗，本機 Moshi Desktop 仍會啟動，但手機推播、Usage 同步與 E2EE 會保留為 `manual_action_required`；請以登入桌面之同一帳號開啟一個**新的提權 PowerShell 7 視窗**，重新執行步驟 6 並輸入有效 pairing token。
+
+每台已成功配對的主機都會啟用並重新檢查 E2EE。若啟用或驗證失敗，步驟 6 會回報 `manual_action_required`，但本機 daemon 仍會繼續執行。手機只有在透過 SSH 連上該主機後才能取得 E2EE 金鑰；未設定 SSH 的主機因此會在手機事件／Usage 顯示加密狀態，直到加入 SSH 存取並由手機連線，但本機 Moshi web UI 仍可使用。
 
 腳本以 `-SkipService` 呼叫 upstream installer，避免在步驟 6 套用設定前先啟動 daemon，或讓安裝卡在等待該長駐子程序。之後由步驟 6 啟動既有 `MoshiHookServe` 排程，並更新自身 process PATH。其他已開啟的終端仍保留舊 PATH；請直接使用 stable 執行檔，不需重新安裝：
 
 ```powershell
 & "$env:LOCALAPPDATA\Programs\Moshi Hook\bin\moshi-hook.exe" version
+& "$env:LOCALAPPDATA\Programs\Moshi Hook\bin\moshi.exe"
 ```
 
-啟動排程後，步驟 6 最多等待本機 gateway 15 秒，再執行一次 `moshi-hook doctor --json`，診斷上限也是 15 秒。腳本檢查 Herdr 與 session readiness 的結果，不只看命令 exit code。舊版 Herdr server 仍在執行、無法取得診斷或結果格式異常時，會在既有步驟報告加入 `manual_action_required` 警告。請先保存 pane 工作，再人工處理或重啟既有 Herdr server，並以 `moshi-hook doctor --json` 複查。腳本不會重啟 Herdr 或套用 doctor 的修正。無關功能、Pro 權限與 Usage snapshots 不列入安裝門檻；這項檢查不代表手機行為已驗收。
+啟動排程後，步驟 6 最多等待本機 gateway 15 秒，再執行一次 `moshi-hook doctor --json`，診斷上限也是 15 秒。腳本檢查 Herdr 與 session readiness 的結果，不只看命令 exit code。Herdr server 停止／不存在、舊版 server 仍在執行、無法取得診斷或結果格式異常時，會在既有步驟報告加入 `manual_action_required` 警告。需要本機 Moshi 時請先啟動 Herdr；若 server 已在執行，請先保存 pane 工作再人工修復或重啟，最後以 `moshi-hook doctor --json` 複查。腳本不會重啟 Herdr 或套用 doctor 的修正。無關功能、Pro 權限與 Usage snapshots 不列入安裝門檻；這項檢查不代表手機行為已驗收。
 
 移除整合與登入排程：
 

@@ -25,6 +25,7 @@
 - GitHub CLI（`gh`）與獨立的 GitHub Copilot CLI
 - Microsoft Intelligent Terminal（Windows 預設終端機）
 - herdr（coding agent 的終端工作區）與 [`kryptamine/herdr-auto-title`](https://github.com/kryptamine/herdr-auto-title) plugin
+- 每台 Windows 主機安裝 Moshi Hook 與免費 browser-based Moshi Desktop UI，並啟用所有 Windows 可用的免費 Hook 功能；配對後啟用 E2EE
 - `MONEY-PC` 與 `MONEY-LP3` 透過 SSH 遠端使用 herdr，也支援手機 Moshi 經 OpenVPN 連線
 
 ### SDK 與執行環境
@@ -67,7 +68,7 @@ iex (Invoke-RestMethod 'https://raw.githubusercontent.com/lettucebo/Ci.Environme
 
 orchestrator 會先將腳本快照到 `C:\ProgramData\CiEnvironment`，再依序執行步驟 0 → 6。Windows 更新會跑**兩次**，以補上第一次重開機後才出現的更新。機器**只在 Windows 回報有待處理的重開機時才重新開機**（因此若第二次更新沒抓到東西就直接接續）——通常 2 到 4 次——並透過使用者登入排程工作（`CiEnvironmentResume`）在每次重開機後自動接續。
 
-Kickoff 可能只詢問一次用戶端的 VPN/SSH 設定，以及任一 host 的 Moshi pairing token。設定、連線與排錯細節請參閱[遠端存取說明](./Environment/ENVIRONMENT-MONEY-INSTALL/REMOTE.zh-TW.md)。
+Kickoff 可能只詢問一次用戶端的 VPN/SSH 設定，以及每台尚未配對的 Windows 主機各一次 Moshi pairing token。設定、連線與排錯細節請參閱[遠端存取說明](./Environment/ENVIRONMENT-MONEY-INSTALL/REMOTE.zh-TW.md)。
 
 > **在 passwordless / Windows Hello（PIN）帳號上為半自動。** 當帳號為 passwordless/Hello-only 時，Windows 會停用密碼式自動登入，因此每次重開機後你需**用 PIN 解鎖**，安裝便會自動繼續；全程不會儲存任何密碼。（若是有密碼的本機/網域帳號，登入照常進行即可。）
 
@@ -165,7 +166,7 @@ iex (Invoke-RestMethod 'https://raw.githubusercontent.com/lettucebo/Ci.Environme
 
 ### 步驟 6：遠端存取（選擇性）
 
-設定 VPN profile、只接受金鑰的 SSH/herdr 遠端存取與 Moshi Hook。需要 PowerShell 7；請先執行步驟 3 安裝 herdr。
+設定 VPN profile、只接受金鑰的 SSH/herdr 遠端存取，並在每台 Windows 主機安裝 Moshi Hook。需要 PowerShell 7；請先執行步驟 3 安裝 herdr 並建立 `C:\Source\Repos`。SSH host 設定仍只限 `MONEY-PC` 與 `MONEY-LP3`。
 
 [開啟 `06.REMOTE.ps1`](./Environment/ENVIRONMENT-MONEY-INSTALL/06.REMOTE.ps1)
 

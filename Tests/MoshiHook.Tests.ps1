@@ -3,17 +3,25 @@ $source = Join-Path (Split-Path $PSScriptRoot -Parent) 'Environment\ENVIRONMENT-
 $tokens = $null; $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($source, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw "FAIL: parser errors in $source" }
-$definition = @($ast.EndBlock.Statements | Where-Object {
-    $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -eq 'Install-MoshiHook'
+$nativeProcessDefinition = @($ast.EndBlock.Statements | Where-Object {
+    $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and
+    $_.Name -eq 'Invoke-MoshiHookProcess'
 })
-if ($definition.Count -ne 1) { throw 'FAIL: expected one Install-MoshiHook definition' }
-. ([scriptblock]::Create($definition[0].Extent.Text))
-foreach ($name in 'Get-MoshiHookDoctorReport', 'Test-MoshiHookReadiness') {
-    $helper = @($ast.EndBlock.Statements | Where-Object {
+if ($nativeProcessDefinition.Count -ne 1) {
+    throw 'FAIL: expected one native Invoke-MoshiHookProcess definition'
+}
+. ([scriptblock]::Create($nativeProcessDefinition[0].Extent.Text))
+$script:nativeMoshiHookProcess = ${function:Invoke-MoshiHookProcess}
+foreach ($name in @(
+    'Test-MoshiOrchestratorChild', 'Get-MoshiPairingToken', 'Get-MoshiHookFilesRoots',
+    'Test-MoshiHookE2eeEnabled', 'Install-MoshiHook',
+    'Get-MoshiHookDoctorReport', 'Test-MoshiHookReadiness'
+)) {
+    $definition = @($ast.EndBlock.Statements | Where-Object {
         $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -eq $name
     })
-    if ($helper.Count -ne 1) { throw "FAIL: expected one $name definition for post-start readiness" }
-    $text = $helper[0].Extent.Text
+    if ($definition.Count -ne 1) { throw "FAIL: expected one $name definition" }
+    $text = $definition[0].Extent.Text
     if ($name -eq 'Get-MoshiHookDoctorReport') {
         $constructor = '[Diagnostics.Process]::new()'
         if (($text.Split($constructor, [StringSplitOptions]::None)).Count -ne 2) {
@@ -25,22 +33,107 @@ foreach ($name in 'Get-MoshiHookDoctorReport', 'Test-MoshiHookReadiness') {
 }
 $script:doctorReader = ${function:Get-MoshiHookDoctorReport}
 
+$orchestratorSource = Join-Path (Split-Path $PSScriptRoot -Parent) 'Environment\ENVIRONMENT-MONEY-INSTALL\Install-All.ps1'
+$orchestratorTokens = $null; $orchestratorErrors = $null
+$orchestratorAst = [Management.Automation.Language.Parser]::ParseFile(
+    $orchestratorSource, [ref]$orchestratorTokens, [ref]$orchestratorErrors
+)
+if ($orchestratorErrors.Count) { throw "FAIL: parser errors in $orchestratorSource" }
+foreach ($name in 'Invoke-MoshiPairingKickoff', 'Test-MoshiPairingCanPrompt') {
+    $definition = @($orchestratorAst.EndBlock.Statements | Where-Object {
+        $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -eq $name
+    })
+    if ($definition.Count -ne 1) { throw "FAIL: expected one $name definition in Install-All.ps1" }
+    . ([scriptblock]::Create($definition[0].Extent.Text))
+}
+
 function Assert($Condition, [string]$Message) {
     if (-not $Condition) { throw "FAIL: $Message" }
+}
+function New-FixtureSecureString {
+    param([string]$Value = 'fixture-token')
+    $secure = [Security.SecureString]::new()
+    foreach ($character in $Value.ToCharArray()) { $secure.AppendChar($character) }
+    $secure.MakeReadOnly()
+    return $secure
 }
 function Invoke-MoshiHookProcess {
     param([string]$Executable, [string[]]$ArgumentList)
     $command = $ArgumentList -join ' '
     $script:calls.Add($command)
     if ($command -eq $script:failCommand) { throw 'fixture settings failure' }
+    if ($command -eq 'pair') { $script:paired = $true }
+    if ($command -eq 'e2ee enable') { $script:e2eeEnabled = $true }
+    if ($command -like 'set files-roots *') {
+        $value = $command.Substring('set files-roots '.Length)
+        $script:filesRoots = @($value -split ',' | ForEach-Object { $_.Trim() })
+    }
+}
+function Invoke-MoshiHookQuery {
+    param([string]$Executable, [string[]]$ArgumentList)
+    $command = $ArgumentList -join ' '
+    $script:calls.Add("query:$command")
+    if ($command -eq $script:failQuery) { throw 'fixture query failure' }
+    switch ($command) {
+        'set files-roots' {
+            if ($script:filesRoots.Count -eq 0) { return 'files-roots: none' }
+            return 'files-roots: ' + ($script:filesRoots -join ',')
+        }
+        'e2ee status' {
+            return ('e2ee: ' + $(if ($script:e2eeEnabled) { 'on' } else { 'off' }))
+        }
+        default { throw "Unexpected Moshi query: $command" }
+    }
 }
 function Remove-IncompleteMoshiReleases { $script:calls.Add('release-check') }
 function Test-Path {
     param($LiteralPath, $PathType)
     if ($LiteralPath -like '*\Moshi\secrets.json') { return $script:paired }
+    if ($LiteralPath -like '*\moshi-pairing.dat') { return $script:handoffExists }
+    if ($LiteralPath -ceq 'C:\Source\Repos') { return $script:reposRootExists }
     return $true
 }
-function Remove-Item { param($LiteralPath, $ErrorAction, [switch]$Force); $script:calls.Add('handoff-cleanup') }
+function Remove-Item {
+    param($LiteralPath, $ErrorAction, [switch]$Force)
+    if ($LiteralPath -eq 'Env:\MOSHI_PAIRING_TOKEN') {
+        $env:MOSHI_PAIRING_TOKEN = $null
+        return
+    }
+    if ($LiteralPath -like '*\moshi-pairing.dat') {
+        if ($script:failHandoffCleanup) { throw 'fixture handoff cleanup failure' }
+        $script:calls.Add('handoff-cleanup')
+        $script:handoffExists = $false
+    }
+}
+function Read-Host {
+    param($Prompt, [switch]$AsSecureString)
+    $script:calls.Add('prompt')
+    return $script:promptToken
+}
+function Get-Content {
+    param($LiteralPath, [switch]$Raw, $ErrorAction)
+    $script:calls.Add('handoff-read')
+    return $script:encryptedHandoff
+}
+function ConvertTo-SecureString {
+    param([string]$String, $ErrorAction)
+    $script:calls.Add('handoff-decrypt')
+    return 'fixture-decrypted-token'
+}
+function ConvertFrom-SecureString {
+    param($SecureString)
+    $script:calls.Add('handoff-encrypt')
+    return 'fixture-encrypted-token'
+}
+function Write-LockedFile {
+    param($Path, $Content, $Encoding)
+    $script:lockedFiles.Add([pscustomobject]@{ Path = $Path; Content = $Content })
+}
+function Write-OrchLog {
+    param($Message, $Level = 'Info')
+    $script:orchLogs.Add([pscustomobject]@{ Message = $Message; Level = $Level })
+}
+function Test-MoshiPairingCanPrompt { return $script:pairingCanPrompt }
 function Add-StepWarning {
     param($Item, $Message, $Status = 'failed')
     $script:warnings.Add([pscustomobject]@{ Item = $Item; Message = $Message; Status = $Status })
@@ -118,7 +211,11 @@ $readyJson = '{"checks":[{"group":"Multiplexers","subject":"herdr","status":"ok"
 function Reset-MoshiFixture {
     $script:calls = [Collections.Generic.List[string]]::new()
     $script:warnings = [Collections.Generic.List[object]]::new()
+    $script:lockedFiles = [Collections.Generic.List[object]]::new()
+    $script:orchLogs = [Collections.Generic.List[object]]::new()
     $script:failCommand = ''
+    $script:failQuery = ''
+    $script:failHandoffCleanup = $false
     $script:registered = $null
     $script:doctorJson = $readyJson
     $script:doctorExitCode = 0
@@ -127,13 +224,49 @@ function Reset-MoshiFixture {
     $script:gatewayReady = $true
     $script:gatewayError = $false
     $script:paired = $true
+    $script:reposRootExists = $true
+    $script:filesRoots = @('C:\Existing Root')
+    $script:e2eeEnabled = $false
+    $script:handoffExists = $true
+    $script:encryptedHandoff = 'fixture-encrypted-token'
+    $script:promptToken = New-FixtureSecureString
+    $script:pairingCanPrompt = $true
     $script:fixtureNow = [datetime]::UtcNow
+    $env:CI_ENV_ORCHESTRATED = $null
+    $env:CI_ENV_STEP_RESULT_PATH = $null
+    $env:CI_ENV_MOSHI_PAIRING_HANDOFF_READY = $null
 }
 
 $originalComputerName = $env:COMPUTERNAME
 $originalPath = $env:Path
+$originalOrchestrated = $env:CI_ENV_ORCHESTRATED
+$originalStepResultPath = $env:CI_ENV_STEP_RESULT_PATH
+$originalMoshiPairingHandoffReady = $env:CI_ENV_MOSHI_PAIRING_HANDOFF_READY
+$originalMoshiPairingToken = $env:MOSHI_PAIRING_TOKEN
+$RootDir = Join-Path $env:ProgramData 'CiEnvironment'
 try {
-    foreach ($hostName in 'MONEY-PC', 'MONEY-LP3') {
+    $argumentProbeRoot = Join-Path $env:TEMP ('CiEnvironment Moshi Argument Probe-' + [guid]::NewGuid().ToString('N'))
+    try {
+        New-Item -ItemType Directory -Path $argumentProbeRoot -Force | Out-Null
+        $argumentProbeScript = Join-Path $argumentProbeRoot 'probe.ps1'
+        $argumentProbeOutput = Join-Path $argumentProbeRoot 'output.txt'
+        @'
+param([string]$OutputPath, [string]$FilesRoots)
+[IO.File]::WriteAllText($OutputPath, $FilesRoots)
+'@ | Set-Content -LiteralPath $argumentProbeScript -Encoding UTF8
+        $expectedFilesRoots = 'C:\Existing Root,C:\Source\Repos'
+        & $script:nativeMoshiHookProcess -Executable (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @(
+            '-NoLogo', '-NoProfile', '-File', $argumentProbeScript,
+            $argumentProbeOutput, $expectedFilesRoots
+        )
+        Assert ([IO.File]::ReadAllText($argumentProbeOutput) -ceq $expectedFilesRoots) 'native Moshi process arguments must preserve a Files-root list containing spaces'
+    } finally {
+        if ([IO.Directory]::Exists($argumentProbeRoot)) {
+            [IO.Directory]::Delete($argumentProbeRoot, $true)
+        }
+    }
+
+    foreach ($hostName in 'MONEY-PC', 'MONEY-LP3', 'MONEY-SLS2') {
         $env:COMPUTERNAME = $hostName
         $env:Path = 'C:\Windows\System32'
         Reset-MoshiFixture
@@ -149,18 +282,21 @@ try {
         Assert ($calls.Contains('set usage-collection on')) "$hostName must enable usage collection (old off default is not acceptable)"
         Assert (-not $calls.Contains('set usage-collection off')) 'must not disable usage'
         foreach ($command in @(
-            'set usage-collection on', 'set always-on-discovery on', 'set auto-update auto',
-            'set suppress-nested-agent-push off', 'set suppress-push-without-mux off',
-            'set scan-ports all', 'set git-background-fetch on', 'install'
+            'set usage-collection on', 'set always-on-discovery on', 'set host-metrics on',
+            'set auto-update auto', 'set suppress-nested-agent-push off',
+            'set suppress-push-without-mux off', 'set mute-push off',
+            'set scan-ports all', 'set git-background-fetch on', 'set inline-visuals on',
+            'install', 'e2ee enable'
         )) {
             Assert ($calls.Contains($command)) "missing command: $command"
             Assert ($calls.IndexOf($command) -lt $calls.IndexOf('start')) "$command must run before daemon startup"
         }
         Assert (-not $calls.Contains('install --target copilot')) 'must not restrict hooks to Copilot'
-        Assert ($calls.Contains('set files-roots C:\Source\Repos') -eq ($hostName -eq 'MONEY-PC')) 'Files root must be MoneyPC-only'
-        if ($hostName -eq 'MONEY-PC') {
-            Assert ($calls.IndexOf('set files-roots C:\Source\Repos') -lt $calls.IndexOf('start')) 'Files root must be applied before daemon startup'
-        }
+        Assert ($calls.Contains('query:set files-roots')) 'read the existing Files roots before writing'
+        Assert ($calls.Contains('set files-roots C:\Existing Root,C:\Source\Repos')) "$hostName must append the repository root without replacing existing roots"
+        Assert ($calls.IndexOf('set files-roots C:\Existing Root,C:\Source\Repos') -lt $calls.IndexOf('start')) 'Files root must be applied before daemon startup'
+        Assert ($calls.Contains('query:e2ee status')) 'check E2EE before enabling it'
+        Assert ($calls.IndexOf('e2ee enable') -lt $calls.IndexOf('start')) 'enable E2EE before daemon startup'
         Assert ($calls.FindAll([Predicate[string]]{ param($item) $item -eq 'register' }).Count -eq 1) 'register exactly once'
         Assert ($calls.FindAll([Predicate[string]]{ param($item) $item -eq 'start' }).Count -eq 1) 'start exactly once'
         Assert ($registered.Name -eq 'MoshiHookServe') 'preserve task name'
@@ -174,7 +310,79 @@ try {
         Assert ($calls.IndexOf('readiness') -gt $calls.IndexOf('start')) 'check readiness after task start'
         Assert (@($calls | Where-Object { $_ -eq 'doctor' }).Count -eq 1) 'run one doctor only'
         Assert ($doctorDisposed) 'dispose diagnostic process'
+        Assert (-not $calls.Contains('handoff-cleanup')) 'standalone setup must not delete the orchestrator handoff'
     }
+
+    Reset-MoshiFixture
+    $script:e2eeEnabled = $true
+    $script:filesRoots = @('C:\Other Root', 'C:\Source\Repos')
+    Install-MoshiHook -PairingToken $null
+    Assert ($warnings.Count -eq 0) 'already-configured hosts must remain warning-free'
+    Assert (-not $calls.Contains('e2ee enable')) 'do not re-enable or rotate existing E2EE'
+    Assert (-not ($calls | Where-Object { $_ -like 'set files-roots*' })) 'do not rewrite Files roots when C:\Source\Repos is already present'
+
+    Reset-MoshiFixture
+    $script:reposRootExists = $false
+    $script:e2eeEnabled = $true
+    Install-MoshiHook -PairingToken $null
+    Assert ($warnings.Count -eq 1 -and $warnings[0].Item -eq 'moshi-hook.files-roots' -and
+        $warnings[0].Status -eq 'manual_action_required') 'missing repository directory must warn explicitly'
+    Assert (-not ($calls | Where-Object { $_ -like 'set files-roots*' })) 'leave Files roots unchanged when the repository directory is missing'
+    Assert ($calls.Contains('start')) 'a missing Files root must not block local Moshi startup'
+
+    Reset-MoshiFixture
+    $script:failQuery = 'set files-roots'
+    $script:e2eeEnabled = $true
+    Install-MoshiHook -PairingToken $null
+    Assert ($warnings.Count -eq 1 -and $warnings[0].Item -eq 'moshi-hook.files-roots' -and
+        $warnings[0].Message -like '*fixture query failure*') 'report a Files-root query failure without guessing or replacing roots'
+    Assert ($calls.Contains('start')) 'a Files-root query failure must not block local Moshi startup'
+
+    Reset-MoshiFixture
+    $script:paired = $false
+    Install-MoshiHook -PairingToken (New-FixtureSecureString)
+    Assert ($warnings.Count -eq 0) "successful pairing must complete setup without warnings: $($warnings.Message -join '; ')"
+    Assert ($calls.Contains('pair')) 'use the supplied pairing token'
+    Assert ($calls.Contains('e2ee enable')) 'enable E2EE after successful pairing'
+    Assert ($calls.IndexOf('e2ee enable') -lt $calls.IndexOf('start')) 'new E2EE setup must precede daemon startup'
+
+    Reset-MoshiFixture
+    $script:paired = $false
+    $script:failCommand = 'pair'
+    Install-MoshiHook -PairingToken (New-FixtureSecureString)
+    Assert ($warnings.Count -eq 1 -and $warnings[0].Item -eq 'moshi-hook.pair' -and
+        $warnings[0].Status -eq 'manual_action_required') 'pairing failure must be isolated as manual follow-up'
+    Assert ($warnings[0].Message -like '*E2EE*' -and $warnings[0].Message -like '*Local Moshi Desktop*') 'explain the pairing/E2EE/local Desktop consequence'
+    Assert ($calls.Contains('start') -and -not $calls.Contains('e2ee enable')) 'pairing failure must not block local Moshi or attempt unpaired E2EE'
+
+    Reset-MoshiFixture
+    $script:failCommand = 'e2ee enable'
+    Install-MoshiHook -PairingToken $null
+    Assert ($warnings.Count -eq 1 -and $warnings[0].Item -eq 'moshi-hook.e2ee' -and
+        $warnings[0].Status -eq 'manual_action_required') 'E2EE failure must be reported without failing setup'
+    Assert ($calls.Contains('start')) 'E2EE failure must not block local Moshi startup'
+
+    Reset-MoshiFixture
+    $env:CI_ENV_ORCHESTRATED = '1'
+    $env:CI_ENV_STEP_RESULT_PATH = 'C:\ProgramData\CiEnvironment\logs\fixture\result.json'
+    $env:CI_ENV_MOSHI_PAIRING_HANDOFF_READY = '1'
+    Install-MoshiHook -PairingToken $null
+    Assert ($calls.Contains('handoff-cleanup') -and -not $handoffExists) 'orchestrated Step 6 must consume and delete the handoff'
+
+    Reset-MoshiFixture
+    $env:CI_ENV_ORCHESTRATED = '1'
+    $env:CI_ENV_STEP_RESULT_PATH = 'C:\ProgramData\CiEnvironment\logs\fixture\result.json'
+    $env:CI_ENV_MOSHI_PAIRING_HANDOFF_READY = '0'
+    Install-MoshiHook -PairingToken $null
+    Assert ($handoffExists -and -not $calls.Contains('handoff-cleanup')) 'Step 6 must not delete a stale handoff rejected by the current run state'
+
+    Reset-MoshiFixture
+    $script:paired = $false
+    $script:failHandoffCleanup = $true
+    $handoffReady = Invoke-MoshiPairingKickoff -ComputerName 'MONEY-SLS2'
+    Assert ($handoffReady -eq $false) 'a locked stale handoff must not be marked ready for this run'
+    Assert (-not $calls.Contains('prompt') -and $lockedFiles.Count -eq 0) 'a stale-handoff cleanup failure must stop pairing without aborting the fresh kickoff'
+    Assert (@($orchLogs | Where-Object { $_.Level -eq 'Warning' -and $_.Message -like '*will not consume*' }).Count -eq 1) 'report stale-handoff cleanup failure as a kickoff warning'
 
     Reset-MoshiFixture
     $script:failCommand = 'set usage-collection on'
@@ -183,6 +391,84 @@ try {
     Assert ($warnings[0].Message -like '*fixture settings failure*') 'retain failure reason'
     Assert (-not $calls.Contains('start') -and -not $calls.Contains('register')) 'must not start after settings failure'
     Assert (-not $calls.Contains('readiness')) 'must not diagnose after settings failure'
+
+    Reset-MoshiFixture
+    $script:paired = $false
+    $env:CI_ENV_ORCHESTRATED = '1'
+    $env:CI_ENV_STEP_RESULT_PATH = 'C:\ProgramData\CiEnvironment\logs\fixture\result.json'
+    $env:CI_ENV_MOSHI_PAIRING_HANDOFF_READY = '1'
+    $token = Get-MoshiPairingToken -CanPrompt $true
+    Assert ($token -eq 'fixture-decrypted-token') 'real orchestrated Step 6 must read the encrypted handoff'
+    Assert ($calls.Contains('handoff-read') -and $calls.Contains('handoff-decrypt') -and
+        -not $calls.Contains('prompt')) 'orchestrated Step 6 must not prompt for the token again'
+
+    Reset-MoshiFixture
+    $script:paired = $false
+    $env:CI_ENV_ORCHESTRATED = '1'
+    $env:CI_ENV_STEP_RESULT_PATH = 'C:\ProgramData\CiEnvironment\logs\fixture\result.json'
+    $env:CI_ENV_MOSHI_PAIRING_HANDOFF_READY = '0'
+    $token = Get-MoshiPairingToken -CanPrompt $true
+    Assert ($null -eq $token -and -not $calls.Contains('handoff-read') -and
+        -not $calls.Contains('prompt')) 'orchestrated Step 6 must ignore stale handoff data when the current run did not save a token'
+
+    Reset-MoshiFixture
+    $script:paired = $false
+    $env:CI_ENV_ORCHESTRATED = '1'
+    $env:CI_ENV_STEP_RESULT_PATH = $null
+    $env:CI_ENV_MOSHI_PAIRING_HANDOFF_READY = '1'
+    $token = Get-MoshiPairingToken -CanPrompt $true
+    Assert ($token -is [Security.SecureString]) 'standalone Step 6 must prompt even if CI_ENV_ORCHESTRATED leaked into the shell'
+    Assert ($calls.Contains('prompt') -and -not $calls.Contains('handoff-read')) 'stale orchestrator flag must not consume the handoff'
+
+    Reset-MoshiFixture
+    $script:paired = $true
+    $token = Get-MoshiPairingToken -CanPrompt $true
+    Assert ($null -eq $token -and -not $calls.Contains('prompt')) 'already-paired hosts must not prompt or read a new token'
+
+    Reset-MoshiFixture
+    $script:paired = $false
+    $script:pairingCanPrompt = $false
+    $null = Invoke-MoshiPairingKickoff -ComputerName 'MONEY-SLS2'
+    Assert ($calls.Contains('handoff-cleanup') -and -not $handoffExists) 'fresh kickoff must clear a stale token even when prompting is unavailable'
+    Assert (-not $calls.Contains('prompt') -and $lockedFiles.Count -eq 0) 'noninteractive kickoff must not prompt or persist a token on a non-remote host'
+
+    Reset-MoshiFixture
+    $script:paired = $false
+    $handoffReady = Invoke-MoshiPairingKickoff -ComputerName 'MONEY-SLS2'
+    Assert ($handoffReady -eq $true) 'a successfully saved pairing token must mark the handoff ready in run state'
+    Assert ($calls.Contains('prompt') -and $calls.Contains('handoff-encrypt')) 'fresh kickoff must collect a token on every Windows host'
+    Assert ($lockedFiles.Count -eq 1 -and $lockedFiles[0].Path -like '*\moshi-pairing.dat' -and
+        $lockedFiles[0].Content -eq 'fixture-encrypted-token') 'fresh kickoff must persist the encrypted token for Step 6'
+
+    Reset-MoshiFixture
+    $script:paired = $true
+    $null = Invoke-MoshiPairingKickoff -ComputerName 'MONEY-SLS2'
+    Assert ($calls.Contains('handoff-cleanup') -and -not $calls.Contains('prompt')) 'fresh kickoff must clear stale handoff state and skip prompting when already paired'
+
+    $moshiInstallCalls = @([regex]::Matches(
+        $ast.Extent.Text,
+        '(?m)^\s*Install-MoshiHook -PairingToken \$script:MoshiPairingToken\s*$'
+    ))
+    Assert ($moshiInstallCalls.Count -eq 1) 'top-level Step 6 must install Moshi Hook exactly once for every host'
+    Assert (-not [regex]::IsMatch(
+        $ast.Extent.Text,
+        '(?s)if\s*\(\$env:COMPUTERNAME\s+-in\s+\$remoteHosts\)\s*\{\s*Install-MoshiHook'
+    )) 'Moshi installation must not remain behind the remote-host gate'
+    $kickoffDefinition = @($orchestratorAst.EndBlock.Statements | Where-Object {
+        $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and
+        $_.Name -eq 'Invoke-MoshiPairingKickoff'
+    })
+    Assert (-not $kickoffDefinition[0].Extent.Text.Contains('MONEY-PC')) 'kickoff pairing must no longer depend on a host-name allowlist'
+    $stepDefinition = @($orchestratorAst.EndBlock.Statements | Where-Object {
+        $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -eq 'Invoke-Step'
+    })
+    Assert ($stepDefinition[0].Extent.Text.Contains('Remove-Item Env:CI_ENV_ORCHESTRATED')) 'Invoke-Step must restore the parent CI_ENV_ORCHESTRATED environment'
+    Assert ($stepDefinition[0].Extent.Text.Contains('CI_ENV_MOSHI_PAIRING_HANDOFF_READY')) 'Invoke-Step must pass the persisted pairing-handoff readiness flag to Step 6 and clean it up'
+    $orchestratorDefinition = @($orchestratorAst.EndBlock.Statements | Where-Object {
+        $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and
+        $_.Name -eq 'Invoke-Orchestrator'
+    })
+    Assert ($orchestratorDefinition[0].Extent.Text.Contains('moshiPairingHandoffReady = $moshiPairingHandoffReady')) 'fresh run state must record whether Step 6 may consume a token'
 
     $cases = @(
         @{ Name = 'version mismatch with exit zero'; Json = $readyJson.Replace('"subject":"herdr","status":"ok"', '"subject":"herdr","status":"fail","detail":"CLI 0.9.5 / server 0.9.0"'); Reason = 'CLI 0.9.5 / server 0.9.0' },
@@ -223,13 +509,21 @@ try {
     Reset-MoshiFixture
     $script:paired = $false
     Install-MoshiHook -PairingToken $null
-    Assert ($warnings.Count -eq 1 -and $warnings[0].Item -eq 'moshi-hook') 'preserve original unpaired warning only'
+    Assert ($warnings.Count -eq 1 -and $warnings[0].Item -eq 'moshi-hook' -and
+        $warnings[0].Status -eq 'manual_action_required') 'preserve the unpaired manual-action warning'
+    Assert ($warnings[0].Message -like '*Local Moshi Desktop*' -and
+        $warnings[0].Message -like '*E2EE*') 'unpaired warning must explain local Desktop and deferred E2EE'
+    Assert ($calls.Contains('start') -and -not $calls.Contains('e2ee enable')) 'start local Moshi but defer E2EE while unpaired'
     Reset-MoshiFixture
     $script:doctorJson = $cases[0].Json
     Install-MoshiHook -PairingToken $null
     Assert ($warnings.Count -eq 1 -and $warnings[0].Item -eq 'moshi-hook.readiness') 'wire diagnostic warning into the installer without generic setup failure'
-    Write-Output "PASS: Moshi full-feature settings, startup ordering and readiness ($($cases.Count) failure cases)."
+    Write-Output "PASS: Moshi all-host free features, pairing, E2EE, startup ordering and readiness ($($cases.Count) diagnostic failure cases)."
 } finally {
     $env:COMPUTERNAME = $originalComputerName
     $env:Path = $originalPath
+    $env:CI_ENV_ORCHESTRATED = $originalOrchestrated
+    $env:CI_ENV_STEP_RESULT_PATH = $originalStepResultPath
+    $env:CI_ENV_MOSHI_PAIRING_HANDOFF_READY = $originalMoshiPairingHandoffReady
+    $env:MOSHI_PAIRING_TOKEN = $originalMoshiPairingToken
 }

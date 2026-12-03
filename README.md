@@ -25,6 +25,7 @@ Automated Windows development environment setup scripts using PowerShell, [WinGe
 - GitHub CLI (`gh`) and the standalone GitHub Copilot CLI
 - Microsoft Intelligent Terminal (the default Windows terminal application)
 - herdr (terminal workspace for coding agents) and the [`kryptamine/herdr-auto-title`](https://github.com/kryptamine/herdr-auto-title) plugin
+- Moshi Hook and the free browser-based Moshi Desktop UI on every Windows host, with all Windows-supported free Hook features and E2EE after pairing
 - Remote herdr access on `MONEY-PC` and `MONEY-LP3` over SSH, including Moshi on a phone over OpenVPN
 
 ### SDKs & Runtimes
@@ -67,7 +68,7 @@ iex (Invoke-RestMethod 'https://raw.githubusercontent.com/lettucebo/Ci.Environme
 
 The orchestrator snapshots the scripts to `C:\ProgramData\CiEnvironment`, then runs Steps 0 → 6 in order. Windows Update runs **twice** to catch updates that only appear after the first reboot. The machine reboots **only when Windows reports a pending reboot** (so a second update pass that finds nothing simply continues) — typically two to four times — resuming automatically after each reboot via a per-user logon Scheduled Task (`CiEnvironmentResume`).
 
-The kickoff may ask once for VPN/SSH settings on client machines and a Moshi pairing token on either host. See the [Remote Access notes](./Environment/ENVIRONMENT-MONEY-INSTALL/REMOTE.md) for setup, connection, and troubleshooting details.
+The kickoff may ask once for VPN/SSH settings on client machines and a Moshi pairing token on every unpaired Windows host. See the [Remote Access notes](./Environment/ENVIRONMENT-MONEY-INSTALL/REMOTE.md) for setup, connection, and troubleshooting details.
 
 > **Semi-automatic on passwordless / Windows Hello (PIN) accounts.** Windows disables password-based auto-logon when the account is passwordless/Hello-only, so after each reboot you must **unlock with your PIN**; the install then continues on its own. No password is ever stored. (On a local/AD account with a password, sign-in still just happens normally.)
 
@@ -165,7 +166,7 @@ For the list of extensions to be installed, see [EdgeExtensions.md](./Environmen
 
 ### Step 6: Remote Access (Optional)
 
-Configure VPN profiles, key-only SSH/herdr access, and Moshi Hook. Requires PowerShell 7; run Step 3 first to install herdr.
+Configure VPN profiles, key-only SSH/herdr access, and Moshi Hook on every Windows host. Requires PowerShell 7; run Step 3 first to install herdr and create `C:\Source\Repos`. SSH host setup remains limited to `MONEY-PC` and `MONEY-LP3`.
 
 [Open `06.REMOTE.ps1`](./Environment/ENVIRONMENT-MONEY-INSTALL/06.REMOTE.ps1)
 
