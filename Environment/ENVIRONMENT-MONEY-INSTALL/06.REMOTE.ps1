@@ -109,12 +109,17 @@ function Write-StepResult {
         Show-Warning -Message "Could not write the step result to '$env:CI_ENV_STEP_RESULT_PATH': $($_.Exception.Message)"
     }
 }
+function Test-MoshiOrchestratorChild {
+    return ($env:CI_ENV_ORCHESTRATED -eq '1' -and
+        -not [string]::IsNullOrWhiteSpace($env:CI_ENV_STEP_RESULT_PATH))
+}
 function Get-MoshiPairingToken {
     param([bool]$CanPrompt)
     $secretsPath = Join-Path $env:LOCALAPPDATA 'Moshi\secrets.json'
     if (Test-Path -LiteralPath $secretsPath -PathType Leaf) { return $null }
 
-    if ($env:CI_ENV_ORCHESTRATED -eq '1') {
+    if (Test-MoshiOrchestratorChild) {
+        if ($env:CI_ENV_MOSHI_PAIRING_HANDOFF_READY -ne '1') { return $null }
         $pairingPath = Join-Path (Join-Path $env:ProgramData 'CiEnvironment') 'moshi-pairing.dat'
         if (-not (Test-Path -LiteralPath $pairingPath -PathType Leaf)) { return $null }
         try {
@@ -128,15 +133,70 @@ function Get-MoshiPairingToken {
     if (-not $CanPrompt) { return $null }
     return Read-Host -Prompt 'Moshi pairing token (press Enter to pair manually later)' -AsSecureString
 }
+function Invoke-MoshiHookQuery {
+    param(
+        [Parameter(Mandatory)][string]$Executable,
+        [Parameter(Mandatory)][string[]]$ArgumentList
+    )
+    $output = @(& $Executable @ArgumentList 2>&1 | ForEach-Object { [string]$_ })
+    $exitCode = $LASTEXITCODE
+    if ($exitCode -ne 0) {
+        $argumentsText = $ArgumentList -join ' '
+        throw ("Moshi Hook query '{0}' failed with exit code {1}: {2}" -f
+            $argumentsText, $exitCode, ($output -join '; '))
+    }
+    return $output
+}
+function Get-MoshiHookFilesRoots {
+    param([Parameter(Mandatory)][string]$Executable)
+    $value = $null
+    $matchCount = 0
+    foreach ($line in @(Invoke-MoshiHookQuery -Executable $Executable -ArgumentList @('set', 'files-roots'))) {
+        if ($line -match '^files-roots:\s*(.*?)\s*$') {
+            $value = $Matches[1]
+            $matchCount++
+        }
+    }
+    if ($matchCount -ne 1 -or [string]::IsNullOrWhiteSpace($value)) {
+        throw 'Could not read the current Moshi Hook files-roots setting.'
+    }
+    if ($value -ieq 'none') { return @() }
+    return @($value -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+}
+function Test-MoshiHookE2eeEnabled {
+    param([Parameter(Mandatory)][string]$Executable)
+    $value = $null
+    $matchCount = 0
+    foreach ($line in @(Invoke-MoshiHookQuery -Executable $Executable -ArgumentList @('e2ee', 'status'))) {
+        if ($line -match '^e2ee:\s*(on|off)(?:\s.*)?$') {
+            $value = $Matches[1]
+            $matchCount++
+        }
+    }
+    if ($matchCount -ne 1) { throw 'Could not read the Moshi Hook E2EE status.' }
+    return $value -ieq 'on'
+}
 function Invoke-MoshiHookProcess {
     param(
         [Parameter(Mandatory)][string]$Executable,
         [Parameter(Mandatory)][string[]]$ArgumentList
     )
-    $process = Start-Process -FilePath $Executable -ArgumentList $ArgumentList `
-        -NoNewWindow -Wait -PassThru -ErrorAction Stop
-    if ($process.ExitCode -ne 0) {
-        throw "Process '$Executable' failed with exit code $($process.ExitCode)."
+    $process = [Diagnostics.Process]::new()
+    try {
+        $process.StartInfo = [Diagnostics.ProcessStartInfo]::new()
+        $process.StartInfo.FileName = $Executable
+        $process.StartInfo.UseShellExecute = $false
+        $process.StartInfo.CreateNoWindow = $true
+        foreach ($argument in $ArgumentList) {
+            $process.StartInfo.ArgumentList.Add([string]$argument)
+        }
+        if (-not $process.Start()) { throw "Could not start process '$Executable'." }
+        $process.WaitForExit()
+        if ($process.ExitCode -ne 0) {
+            throw "Process '$Executable' failed with exit code $($process.ExitCode)."
+        }
+    } finally {
+        $process.Dispose()
     }
 }
 function Get-MoshiHookDoctorReport {
@@ -223,7 +283,7 @@ function Test-MoshiHookReadiness {
         }
     } catch {
         Add-StepWarning -Item 'moshi-hook.readiness' -Status 'manual_action_required' `
-            -Message "Moshi Hook is installed, but HerdR readiness is not confirmed: $($_.Exception.Message) Save pane work before manually repairing or restarting the existing HerdR server; recheck with 'moshi-hook doctor --json'."
+            -Message "Moshi Hook is installed, but HerdR readiness is not confirmed: $($_.Exception.Message) Start HerdR for local Moshi use. If a HerdR server is already running, save pane work before repairing or restarting it; recheck with 'moshi-hook doctor --json'."
     }
 }
 function Remove-IncompleteMoshiReleases {
@@ -259,29 +319,69 @@ function Install-MoshiHook {
         if (($env:Path -split ';') -notcontains $bin) { $env:Path = "$bin;$env:Path" }
         Invoke-MoshiHookProcess -Executable $exe -ArgumentList @('set', 'usage-collection', 'on')
         Invoke-MoshiHookProcess -Executable $exe -ArgumentList @('set', 'always-on-discovery', 'on')
+        Invoke-MoshiHookProcess -Executable $exe -ArgumentList @('set', 'host-metrics', 'on')
         Invoke-MoshiHookProcess -Executable $exe -ArgumentList @('set', 'auto-update', 'auto')
         Invoke-MoshiHookProcess -Executable $exe -ArgumentList @('set', 'suppress-nested-agent-push', 'off')
         Invoke-MoshiHookProcess -Executable $exe -ArgumentList @('set', 'suppress-push-without-mux', 'off')
+        Invoke-MoshiHookProcess -Executable $exe -ArgumentList @('set', 'mute-push', 'off')
         Invoke-MoshiHookProcess -Executable $exe -ArgumentList @('set', 'scan-ports', 'all')
         Invoke-MoshiHookProcess -Executable $exe -ArgumentList @('set', 'git-background-fetch', 'on')
-        if ($env:COMPUTERNAME -ieq 'MONEY-PC') {
-            Invoke-MoshiHookProcess -Executable $exe -ArgumentList @('set', 'files-roots', 'C:\Source\Repos')
+        Invoke-MoshiHookProcess -Executable $exe -ArgumentList @('set', 'inline-visuals', 'on')
+        $reposRoot = 'C:\Source\Repos'
+        if (Test-Path -LiteralPath $reposRoot -PathType Container) {
+            try {
+                $filesRoots = @(Get-MoshiHookFilesRoots -Executable $exe)
+                if ($filesRoots -notcontains $reposRoot) {
+                    $filesRoots += $reposRoot
+                    Invoke-MoshiHookProcess -Executable $exe -ArgumentList @(
+                        'set', 'files-roots', ($filesRoots -join ',')
+                    )
+                }
+            } catch {
+                Add-StepWarning -Item 'moshi-hook.files-roots' -Status 'manual_action_required' `
+                    -Message "Moshi Hook is installed, but C:\Source\Repos could not be added to files-roots without replacing existing roots: $($_.Exception.Message)"
+            }
+        } else {
+            Add-StepWarning -Item 'moshi-hook.files-roots' -Status 'manual_action_required' `
+                -Message 'C:\Source\Repos does not exist; Moshi Hook files-roots was left unchanged.'
         }
         Invoke-MoshiHookProcess -Executable $exe -ArgumentList @('install')
 
         $secretsPath = Join-Path $env:LOCALAPPDATA 'Moshi\secrets.json'
+        $pairingSucceeded = $false
+        $pairingFailed = $false
         if ($PairingToken -and $PairingToken.Length -gt 0) {
             $pointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($PairingToken)
             try {
                 $env:MOSHI_PAIRING_TOKEN = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($pointer)
                 Invoke-MoshiHookProcess -Executable $exe -ArgumentList @('pair')
+                $pairingSucceeded = $true
+            } catch {
+                $pairingFailed = $true
+                Add-StepWarning -Item 'moshi-hook.pair' -Status 'manual_action_required' `
+                    -Message "Moshi pairing failed, so E2EE cannot be enabled yet. Local Moshi Desktop still works. Rerun Step 6 (06.REMOTE.ps1) with a valid pairing token: $($_.Exception.Message)"
             } finally {
                 Remove-Item Env:\MOSHI_PAIRING_TOKEN -ErrorAction SilentlyContinue
                 [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer)
             }
-        } elseif (-not (Test-Path -LiteralPath $secretsPath -PathType Leaf)) {
+        }
+        $isPaired = $pairingSucceeded -or (Test-Path -LiteralPath $secretsPath -PathType Leaf)
+        if (-not $isPaired -and -not $pairingFailed) {
             Add-StepWarning -Item 'moshi-hook' -Status 'manual_action_required' `
-                -Message 'Moshi Hook is installed but not paired. Open a new elevated PowerShell 7 window as the signed-in desktop user, rerun Step 6 (06.REMOTE.ps1), and enter the pairing token at its start.'
+                -Message "Moshi Hook is installed but not paired, so E2EE cannot be enabled yet. Local Moshi Desktop still works with 'moshi'. Open a new elevated PowerShell 7 window as the signed-in desktop user, rerun Step 6 (06.REMOTE.ps1), and enter the pairing token."
+        }
+        if ($isPaired) {
+            try {
+                if (-not (Test-MoshiHookE2eeEnabled -Executable $exe)) {
+                    Invoke-MoshiHookProcess -Executable $exe -ArgumentList @('e2ee', 'enable')
+                    if (-not (Test-MoshiHookE2eeEnabled -Executable $exe)) {
+                        throw 'E2EE did not report enabled after setup.'
+                    }
+                }
+            } catch {
+                Add-StepWarning -Item 'moshi-hook.e2ee' -Status 'manual_action_required' `
+                    -Message "Moshi Hook is paired, but E2EE could not be enabled. Local Moshi Desktop remains available; rerun Step 6 after resolving this error: $($_.Exception.Message)"
+            }
         }
 
         $userSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -301,7 +401,9 @@ function Install-MoshiHook {
     } catch {
         Add-StepWarning -Item 'moshi-hook' -Message "Moshi Hook setup failed: $($_.Exception.Message)"
     } finally {
-        if (Test-Path -LiteralPath $pairingPath -PathType Leaf) {
+        if ((Test-MoshiOrchestratorChild) -and
+            $env:CI_ENV_MOSHI_PAIRING_HANDOFF_READY -eq '1' -and
+            (Test-Path -LiteralPath $pairingPath -PathType Leaf)) {
             try {
                 Remove-Item -LiteralPath $pairingPath -Force -ErrorAction Stop
             } catch {
@@ -733,15 +835,6 @@ $script:RemoteClientPaths = $null
 $script:HerdrMachineRegistrationAttempted = $false
 $script:MoshiPairingToken = $null
 $clientCanPrompt = [Environment]::UserInteractive -and -not [Console]::IsInputRedirected
-if ($env:COMPUTERNAME -in $remoteHosts) {
-    try {
-        $script:MoshiPairingToken = Get-MoshiPairingToken -CanPrompt (
-            $env:CI_ENV_ORCHESTRATED -ne '1' -and $clientCanPrompt
-        )
-    } catch {
-        Add-StepWarning -Item 'moshi-hook' -Message 'Could not prepare the Moshi pairing token; pairing may need to be completed manually.'
-    }
-}
 if ($env:COMPUTERNAME -notin $remoteHosts -and
     $env:CI_ENV_ORCHESTRATED -ne '1' -and $clientCanPrompt) {
     try {
@@ -752,6 +845,13 @@ if ($env:COMPUTERNAME -notin $remoteHosts -and
     } catch {
         Add-StepWarning -Item 'herdr.remote-client' -Message "Could not prepare remote client access: $($_.Exception.Message)"
     }
+}
+try {
+    $script:MoshiPairingToken = Get-MoshiPairingToken -CanPrompt (
+        -not (Test-MoshiOrchestratorChild) -and $clientCanPrompt
+    )
+} catch {
+    Add-StepWarning -Item 'moshi-hook' -Message 'Could not prepare the Moshi pairing token; pairing may need to be completed manually.'
 }
 
 # The installer has finished configuring herdr; host setup needs its stable junction.
@@ -772,9 +872,8 @@ try {
 } catch {
     Add-StepWarning -Item 'herdr.remote' -Message "Remote herdr setup did not complete: $($_.Exception.Message)"
 }
-if ($env:COMPUTERNAME -in $remoteHosts) {
-    Install-MoshiHook -PairingToken $script:MoshiPairingToken
-}
+Show-Section -Message "Install and configure Moshi Hook" -Emoji "🐱" -Color "Green"
+Install-MoshiHook -PairingToken $script:MoshiPairingToken
 
 $elapsed = (Get-Date) - $scriptStart
 foreach ($remoteTempDir in $script:RemoteSetupTempDirs) {

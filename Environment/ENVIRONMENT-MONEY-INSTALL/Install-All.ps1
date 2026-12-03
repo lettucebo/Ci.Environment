@@ -485,31 +485,46 @@ function Invoke-RemoteClientKickoff {
     }
 }
 
+function Test-MoshiPairingCanPrompt {
+    return ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected)
+}
 function Invoke-MoshiPairingKickoff {
     param([string]$ComputerName = $env:COMPUTERNAME)
-    if (@('MONEY-PC', 'MONEY-LP3') -notcontains $ComputerName) { return }
-
+    $pairingPath = Join-Path $RootDir 'moshi-pairing.dat'
+    if (Test-Path -LiteralPath $pairingPath -PathType Leaf) {
+        try {
+            Remove-Item -LiteralPath $pairingPath -Force -ErrorAction Stop
+        } catch {
+            Write-OrchLog "Could not clear the stale Moshi pairing token; Step 6 will not consume it: $($_.Exception.Message)" 'Warning'
+            return $false
+        }
+    }
     $secretsPath = Join-Path $env:LOCALAPPDATA 'Moshi\secrets.json'
-    if (Test-Path -LiteralPath $secretsPath -PathType Leaf) { return }
+    if (Test-Path -LiteralPath $secretsPath -PathType Leaf) { return $false }
+    if (-not (Test-MoshiPairingCanPrompt)) {
+        Write-OrchLog 'No interactive console is available for the Moshi pairing token; Step 6 will require manual pairing.' 'Warning'
+        return $false
+    }
 
     try {
         $token = Read-Host 'Moshi pairing token (press Enter to pair manually later)' -AsSecureString
     } catch {
         Write-OrchLog 'Could not collect the Moshi pairing token; Step 6 will require manual pairing.' 'Warning'
-        return
+        return $false
     }
     if ($null -eq $token -or $token.Length -eq 0) {
         Write-OrchLog 'No Moshi pairing token provided; Step 6 will require manual pairing.' 'Warning'
-        return
+        return $false
     }
 
     try {
-        $pairingPath = Join-Path $RootDir 'moshi-pairing.dat'
         $encryptedToken = ConvertFrom-SecureString -SecureString $token
         Write-LockedFile -Path $pairingPath -Content $encryptedToken -Encoding (New-Object System.Text.UTF8Encoding($true))
         Write-OrchLog 'Moshi pairing token saved for Step 6.' 'Info'
+        return $true
     } catch {
         Write-OrchLog 'Could not save the Moshi pairing token; Step 6 will require manual pairing.' 'Warning'
+        return $false
     }
 }
 
@@ -598,6 +613,7 @@ function Invoke-Step {
     $env:CI_ENV_ORCHESTRATED = '1'   # child inherits this; suppresses the step's own shutdown
     $env:CI_ENV_STEP_LOG_DIR = $stepLogDir
     $env:CI_ENV_STEP_RESULT_PATH = $resultPath
+    $env:CI_ENV_MOSHI_PAIRING_HANDOFF_READY = if ([bool]$State.moshiPairingHandoffReady) { '1' } else { '0' }
     try {
         $proc = Start-Process -FilePath $hostExe `
             -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $scriptPath) `
@@ -607,8 +623,10 @@ function Invoke-Step {
         Write-OrchLog "Could not launch $($Entry.name): $($_.Exception.Message)" 'Error'
         return [pscustomobject]@{ ExitCode = 1004; Warnings = @() }
     } finally {
+        Remove-Item Env:CI_ENV_ORCHESTRATED -ErrorAction SilentlyContinue
         Remove-Item Env:CI_ENV_STEP_LOG_DIR -ErrorAction SilentlyContinue
         Remove-Item Env:CI_ENV_STEP_RESULT_PATH -ErrorAction SilentlyContinue
+        Remove-Item Env:CI_ENV_MOSHI_PAIRING_HANDOFF_READY -ErrorAction SilentlyContinue
     }
 
     $warnings = @()
@@ -728,7 +746,7 @@ function Invoke-Orchestrator {
                 Initialize-RootDir
                 Invoke-Snapshot
                 Invoke-RemoteClientKickoff
-                Invoke-MoshiPairingKickoff
+                $moshiPairingHandoffReady = [bool](Invoke-MoshiPairingKickoff)
                 $steps = @()
                 foreach ($p in $Pipeline) {
                     $steps += [ordered]@{
@@ -750,6 +768,7 @@ function Invoke-Orchestrator {
                     rebootPending    = $false
                     rebootBootMarker = $null
                     rebootReissues   = 0
+                    moshiPairingHandoffReady = $moshiPairingHandoffReady
                     steps            = $steps
                 }
                 Save-OrchState -State $fresh
