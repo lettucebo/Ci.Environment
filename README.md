@@ -25,7 +25,7 @@ Automated Windows development environment setup scripts using PowerShell, [WinGe
 - GitHub CLI (`gh`) and the standalone GitHub Copilot CLI
 - Microsoft Intelligent Terminal (the default Windows terminal application)
 - herdr (terminal workspace for coding agents) and the [`kryptamine/herdr-auto-title`](https://github.com/kryptamine/herdr-auto-title) plugin
-- Moshi Hook and the free browser-based Moshi Desktop UI on every Windows host, with all Windows-supported free Hook features and E2EE after pairing
+- Moshi Hook and the free browser-based Moshi Desktop UI with Windows-supported free Hook settings on every Windows host; paired SSH hosts (`MONEY-PC` and `MONEY-LP3`) also enable E2EE
 - Remote herdr access on `MONEY-PC` and `MONEY-LP3` over SSH, including Moshi on a phone over OpenVPN
 
 ### SDKs & Runtimes

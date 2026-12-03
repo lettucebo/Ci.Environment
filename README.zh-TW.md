@@ -25,7 +25,7 @@
 - GitHub CLI（`gh`）與獨立的 GitHub Copilot CLI
 - Microsoft Intelligent Terminal（Windows 預設終端機）
 - herdr（coding agent 的終端工作區）與 [`kryptamine/herdr-auto-title`](https://github.com/kryptamine/herdr-auto-title) plugin
-- 每台 Windows 主機安裝 Moshi Hook 與免費 browser-based Moshi Desktop UI，並啟用所有 Windows 可用的免費 Hook 功能；配對後啟用 E2EE
+- 每台 Windows 主機安裝 Moshi Hook 與免費 browser-based Moshi Desktop UI，並啟用 Windows 可用的免費 Hook 設定；已配對的 SSH host（`MONEY-PC`、`MONEY-LP3`）另啟用 E2EE
 - `MONEY-PC` 與 `MONEY-LP3` 透過 SSH 遠端使用 herdr，也支援手機 Moshi 經 OpenVPN 連線
 
 ### SDK 與執行環境
