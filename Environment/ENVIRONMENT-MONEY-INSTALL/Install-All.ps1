@@ -47,6 +47,77 @@ function Show-Warning { param([string]$Message,[string]$Emoji="⚠️") Write-Ho
 function Show-Error { param([string]$Message,[string]$Emoji="❌") Write-Host "$Emoji $Message" -ForegroundColor Red }
 function Show-Success { param([string]$Message,[string]$Emoji="✅") Write-Host "$Emoji $Message" -ForegroundColor Green }
 
+function Get-HostCpuArchitecture {
+    try {
+        $architecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToUpperInvariant()
+        if ($architecture -in @('ARM64', 'X64', 'X86')) { return $architecture }
+    } catch { }
+
+    $environmentArchitecture = if ($env:PROCESSOR_ARCHITEW6432) {
+        $env:PROCESSOR_ARCHITEW6432
+    } else {
+        $env:PROCESSOR_ARCHITECTURE
+    }
+    switch -Regex ($environmentArchitecture) {
+        '^(?i:ARM64)$' { return 'ARM64' }
+        '^(?i:AMD64|X64)$' { return 'X64' }
+        '^(?i:X86)$' { return 'X86' }
+    }
+    throw "Could not determine the host CPU architecture from '$environmentArchitecture'."
+}
+
+function Get-NativeProgramFilesPath {
+    if (-not [string]::IsNullOrWhiteSpace($env:ProgramW6432)) {
+        return [IO.Path]::GetFullPath($env:ProgramW6432).TrimEnd('\')
+    }
+    if ([string]::IsNullOrWhiteSpace($env:ProgramFiles)) {
+        throw 'Could not resolve Program Files.'
+    }
+    return [IO.Path]::GetFullPath($env:ProgramFiles).TrimEnd('\')
+}
+
+function Get-PeFileArchitecture {
+    param([Parameter(Mandatory)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "PE file not found: $Path"
+    }
+    $stream = [IO.File]::Open(
+        $Path,
+        [IO.FileMode]::Open,
+        [IO.FileAccess]::Read,
+        ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+    )
+    try {
+        $reader = New-Object IO.BinaryReader($stream, [Text.Encoding]::ASCII, $true)
+        try {
+            if ($stream.Length -lt 64 -or $reader.ReadUInt16() -ne 0x5A4D) {
+                throw "File is not a valid PE executable: $Path"
+            }
+            $stream.Position = 0x3C
+            $peOffset = $reader.ReadInt32()
+            if ($peOffset -lt 0 -or $peOffset -gt ($stream.Length - 6)) {
+                throw "PE header offset is invalid: $Path"
+            }
+            $stream.Position = $peOffset
+            if ($reader.ReadUInt32() -ne 0x00004550) {
+                throw "PE signature is invalid: $Path"
+            }
+            $machine = $reader.ReadUInt16()
+            switch ($machine) {
+                0x014C { return 'X86' }
+                0x8664 { return 'X64' }
+                0xAA64 { return 'ARM64' }
+                0x01C0 { return 'ARM' }
+                default { throw "Unsupported PE machine value 0x$($machine.ToString('X4')): $Path" }
+            }
+        } finally {
+            $reader.Dispose()
+        }
+    } finally {
+        $stream.Dispose()
+    }
+}
+
 # --- Constants ---
 $RepoRawBase = 'https://raw.githubusercontent.com/lettucebo/Ci.Environment/master/Environment/ENVIRONMENT-MONEY-INSTALL'
 $RootDir      = Join-Path $env:ProgramData 'CiEnvironment'
@@ -56,7 +127,9 @@ $StatePath    = Join-Path $RootDir 'state.json'
 $LogPath      = Join-Path $LogDir 'install-all.log'
 $TaskName     = 'CiEnvironmentResume'
 $MutexName    = 'Global\CiEnvironmentInstallAll'
-$Pwsh7        = Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'
+$HostCpuArchitecture = Get-HostCpuArchitecture
+$NativeProgramFiles = Get-NativeProgramFilesPath
+$Pwsh7        = Join-Path $NativeProgramFiles 'PowerShell\7\pwsh.exe'
 $Ps51         = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $StateVersion = 6
 $MaxAttempts  = 2   # per pipeline entry; abort when exceeded (crash-loop guard)
@@ -590,11 +663,20 @@ function Invoke-Step {
         return [pscustomobject]@{ ExitCode = 1001; Warnings = @() }
     }
 
-    if ($Entry.requiresPwsh7 -and -not (Test-Path $Pwsh7)) {
-        Write-OrchLog "PowerShell 7 not found at $Pwsh7 but $($Entry.name) requires it (did 00 fail?)." 'Error'
+    $pwsh7Available = Test-Path -LiteralPath $Pwsh7 -PathType Leaf
+    if ($pwsh7Available -and $HostCpuArchitecture -eq 'ARM64') {
+        try {
+            $pwsh7Available = (Get-PeFileArchitecture -Path $Pwsh7) -eq 'ARM64'
+        } catch {
+            $pwsh7Available = $false
+            Write-OrchLog "Could not verify the ARM64 PowerShell 7 executable at ${Pwsh7}: $($_.Exception.Message)" 'Error'
+        }
+    }
+    if ($Entry.requiresPwsh7 -and -not $pwsh7Available) {
+        Write-OrchLog "PowerShell 7 ($HostCpuArchitecture) not found and verified at $Pwsh7, but $($Entry.name) requires it (did 00 fail?)." 'Error'
         return [pscustomobject]@{ ExitCode = 1002; Warnings = @() }
     }
-    $hostExe = if ($Entry.requiresPwsh7) { $Pwsh7 } elseif (Test-Path $Pwsh7) { $Pwsh7 } else { $Ps51 }
+    $hostExe = if ($pwsh7Available) { $Pwsh7 } else { $Ps51 }
 
     $runId = if ($State.runId) { [string]$State.runId } else { 'legacy-v5' }
     $logStem = 'run-{0}-{1:D2}-{2}-attempt-{3}-{4}' -f `

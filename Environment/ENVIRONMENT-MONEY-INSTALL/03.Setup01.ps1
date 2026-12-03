@@ -297,8 +297,11 @@ function Set-ProtectedInstallerAcl {
 }
 
 function New-ProtectedInstallerDirectory {
-    param([string]$Prefix = 'CiEnvironmentInstaller')
-    $path = Join-Path $env:ProgramData ("{0}-{1}" -f $Prefix, ([guid]::NewGuid().ToString('N')))
+    param(
+        [string]$Parent = $env:ProgramData,
+        [string]$Prefix = 'CiEnvironmentInstaller'
+    )
+    $path = Join-Path $Parent ("{0}-{1}" -f $Prefix, ([guid]::NewGuid().ToString('N')))
     $security = New-ProtectedInstallerSecurity -Directory $true
     [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($path), $security)
     Set-ProtectedInstallerAcl -Path $path
@@ -357,6 +360,150 @@ function Test-InstalledApplication {
     return $null -ne (Get-ItemProperty -Path $uninstallPaths -ErrorAction SilentlyContinue |
         Where-Object { $_.DisplayName -like $DisplayNamePattern } |
         Select-Object -First 1)
+}
+
+function Get-HostCpuArchitecture {
+    try {
+        $architecture = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToUpperInvariant()
+        if ($architecture -in @('ARM64', 'X64', 'X86')) { return $architecture }
+    } catch { }
+
+    $environmentArchitecture = if ($env:PROCESSOR_ARCHITEW6432) {
+        $env:PROCESSOR_ARCHITEW6432
+    } else {
+        $env:PROCESSOR_ARCHITECTURE
+    }
+    switch -Regex ($environmentArchitecture) {
+        '^(?i:ARM64)$' { return 'ARM64' }
+        '^(?i:AMD64|X64)$' { return 'X64' }
+        '^(?i:X86)$' { return 'X86' }
+    }
+    throw "Could not determine the host CPU architecture from '$environmentArchitecture'."
+}
+
+function Get-NativeProgramFilesPath {
+    if (-not [string]::IsNullOrWhiteSpace($env:ProgramW6432)) {
+        return [IO.Path]::GetFullPath($env:ProgramW6432).TrimEnd('\')
+    }
+    if ([string]::IsNullOrWhiteSpace($env:ProgramFiles)) {
+        throw 'Could not resolve Program Files.'
+    }
+    return [IO.Path]::GetFullPath($env:ProgramFiles).TrimEnd('\')
+}
+
+function Get-PeFileArchitecture {
+    param([Parameter(Mandatory)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "PE file not found: $Path"
+    }
+    $stream = [IO.File]::Open(
+        $Path,
+        [IO.FileMode]::Open,
+        [IO.FileAccess]::Read,
+        ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+    )
+    try {
+        $reader = [IO.BinaryReader]::new($stream, [Text.Encoding]::ASCII, $true)
+        try {
+            if ($stream.Length -lt 64 -or $reader.ReadUInt16() -ne 0x5A4D) {
+                throw "File is not a valid PE executable: $Path"
+            }
+            $stream.Position = 0x3C
+            $peOffset = $reader.ReadInt32()
+            if ($peOffset -lt 0 -or $peOffset -gt ($stream.Length - 6)) {
+                throw "PE header offset is invalid: $Path"
+            }
+            $stream.Position = $peOffset
+            if ($reader.ReadUInt32() -ne 0x00004550) {
+                throw "PE signature is invalid: $Path"
+            }
+            $machine = $reader.ReadUInt16()
+            switch ($machine) {
+                0x014C { return 'X86' }
+                0x8664 { return 'X64' }
+                0xAA64 { return 'ARM64' }
+                0x01C0 { return 'ARM' }
+                default { throw "Unsupported PE machine value 0x$($machine.ToString('X4')): $Path" }
+            }
+        } finally {
+            $reader.Dispose()
+        }
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+function Invoke-VerifiedHttpsDownload {
+    param(
+        [Parameter(Mandatory)][string]$Uri,
+        [Parameter(Mandatory)][string]$Destination,
+        [Parameter(Mandatory)][string[]]$AllowedHosts,
+        [int]$MaxRedirects = 5
+    )
+    $current = [uri]$Uri
+    for ($hop = 0; $hop -le $MaxRedirects; $hop++) {
+        if (-not $current.IsAbsoluteUri -or $current.Scheme -ine 'https') {
+            throw "Download URI is not HTTPS: $current"
+        }
+        if ($AllowedHosts -notcontains $current.Host) {
+            throw "Download host '$($current.Host)' is not allowed."
+        }
+
+        $request = [Net.HttpWebRequest]::Create($current)
+        $request.AllowAutoRedirect = $false
+        $request.Method = 'GET'
+        $request.UserAgent = 'Ci.Environment'
+        $request.Timeout = 30000
+        $request.ReadWriteTimeout = 30000
+        $response = $null
+        try {
+            try {
+                $response = [Net.HttpWebResponse]$request.GetResponse()
+            } catch [Net.WebException] {
+                if ($_.Exception.Response -is [Net.HttpWebResponse]) {
+                    $response = [Net.HttpWebResponse]$_.Exception.Response
+                } else {
+                    throw
+                }
+            }
+            $status = [int]$response.StatusCode
+            if ($status -in @(301, 302, 303, 307, 308)) {
+                $location = $response.Headers['Location']
+                if ([string]::IsNullOrWhiteSpace($location)) {
+                    throw "Redirect from '$current' did not include Location."
+                }
+                $current = [uri]::new($current, $location)
+                continue
+            }
+            if ($status -ne 200) {
+                throw "Download returned HTTP $status from '$current'."
+            }
+
+            $inputStream = $response.GetResponseStream()
+            $outputStream = $null
+            try {
+                $outputStream = [IO.File]::Open(
+                    $Destination,
+                    [IO.FileMode]::Create,
+                    [IO.FileAccess]::Write,
+                    [IO.FileShare]::None
+                )
+                $buffer = [byte[]]::new(81920)
+                while (($count = $inputStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                    $outputStream.Write($buffer, 0, $count)
+                }
+                $outputStream.Flush($true)
+            } finally {
+                if ($inputStream) { $inputStream.Dispose() }
+                if ($outputStream) { $outputStream.Dispose() }
+            }
+            Set-ProtectedInstallerAcl -Path $Destination
+            return $current
+        } finally {
+            if ($response) { $response.Dispose() }
+        }
+    }
+    throw "Download exceeded $MaxRedirects redirects: $Uri"
 }
 
 # GDI 字型 API。安裝後呼叫 AddFontResourceW，讓字型不必登出／重開機就能在本次工作階段使用；
@@ -617,10 +764,15 @@ function Invoke-ProcessWithTimeout {
             $TimeoutMilliseconds - $stopwatch.ElapsedMilliseconds
         )
         if (-not $process.WaitForExit($remainingMilliseconds)) {
+            $timeoutMessage = "Process timed out after $TimeoutMilliseconds milliseconds: $FilePath"
             if (-not $process.HasExited) {
-                $process.Kill($true)
+                try {
+                    $process.Kill($true)
+                } catch {
+                    $timeoutMessage += " Termination of the process tree failed: $($_.Exception.Message)"
+                }
             }
-            throw "Process timed out after $TimeoutMilliseconds milliseconds: $FilePath"
+            throw $timeoutMessage
         }
         $remainingMilliseconds = $TimeoutMilliseconds - $stopwatch.ElapsedMilliseconds
         if ($remainingMilliseconds -le 0 -or
@@ -664,6 +816,16 @@ function Invoke-WingetVerificationWithTimeout {
         -ErrorAction SilentlyContinue
     if ($installedApplication) {
         $initialization += "function Test-InstalledApplication {`n$($installedApplication.Definition)`n}"
+    }
+    $peArchitecture = Get-Command Get-PeFileArchitecture -CommandType Function `
+        -ErrorAction SilentlyContinue
+    if ($peArchitecture) {
+        $initialization += "function Get-PeFileArchitecture {`n$($peArchitecture.Definition)`n}"
+    }
+    $nativeProgramFiles = Get-Command Get-NativeProgramFilesPath -CommandType Function `
+        -ErrorAction SilentlyContinue
+    if ($nativeProgramFiles) {
+        $initialization += "function Get-NativeProgramFilesPath {`n$($nativeProgramFiles.Definition)`n}"
     }
     $nativePreference = if ($PSNativeCommandUseErrorActionPreference) { '$true' } else { '$false' }
     $initialization += @"
@@ -785,15 +947,19 @@ function Install-WingetPackage {
         [string]$Custom,
         [string]$Scope,
         [string]$InstallerType,
+        [string]$Architecture,
         [string]$AppxName,
-        [scriptblock]$Verify
+        [scriptblock]$Verify,
+        [switch]$Force,
+        [int]$TimeoutSeconds = 0
     )
     $script:WingetIndex = [int]$script:WingetIndex + 1
     Show-Info -Message "[$script:WingetIndex] Ensuring $Id is installed..." -Emoji "⏳"
 
     try {
         $wingetPath = Wait-WingetReady
-        if (Test-WingetPackagePresent -WingetPath $wingetPath -Id $Id -AppxName $AppxName -Verify $Verify) {
+        if (-not $Force -and
+            (Test-WingetPackagePresent -WingetPath $wingetPath -Id $Id -AppxName $AppxName -Verify $Verify)) {
             Show-Info -Message "$Id is already installed; skipping." -Emoji "⏭️"
             return
         }
@@ -813,6 +979,8 @@ function Install-WingetPackage {
     if ($Custom)  { $wingetArgs += @("--custom", $Custom) }
     if ($Scope) { $wingetArgs += @("--scope", $Scope) }
     if ($InstallerType) { $wingetArgs += @("--installer-type", $InstallerType) }
+    if ($Architecture) { $wingetArgs += @("--architecture", $Architecture) }
+    if ($Force) { $wingetArgs += "--force" }
 
     # A WinGet completion/reboot HRESULT is not proof that an asynchronous installer is already
     # visible, while registration-only HRESULTs prove that another install attempt would overlap or
@@ -827,7 +995,7 @@ function Install-WingetPackage {
     $lastErrorMessage = $null
     $retrySuppressedReason = $null
     $retryErrorMessage = $null
-    $warningStatus = 'failed'
+    $warningStatus = if ($Force -or $TimeoutSeconds -gt 0) { 'manual_action_required' } else { 'failed' }
     for ($attempt = 1; $attempt -le 2; $attempt++) {
         if (-not (Wait-MsiIdle)) {
             if ($attempt -eq 1) {
@@ -873,10 +1041,26 @@ function Install-WingetPackage {
         }
 
         try {
-            $install = Invoke-NativeCommandWithExitCode -Command {
-                & $wingetPath @wingetArgs *> $attemptLogPath
+            if ($TimeoutSeconds -gt 0) {
+                $install = Invoke-ProcessWithTimeout -FilePath $wingetPath `
+                    -ArgumentList $wingetArgs `
+                    -TimeoutMilliseconds ($TimeoutSeconds * 1000)
+                Set-Content -LiteralPath $attemptLogPath `
+                    -Value (($install.Output | ForEach-Object { [string]$_ }) -join [Environment]::NewLine) `
+                    -Encoding utf8
+            } else {
+                $install = Invoke-NativeCommandWithExitCode -Command {
+                    & $wingetPath @wingetArgs *> $attemptLogPath
+                }
             }
         } catch {
+            if ($_.Exception.Message -match 'timed out|output capture timed out') {
+                Set-Content -LiteralPath $attemptLogPath -Value $_.Exception.Message -Encoding utf8
+                $retrySuppressedReason = "$Id WinGet operation timed out after $TimeoutSeconds seconds; state may be unknown, so no retry was attempted"
+                $lastLogPath = $attemptLogPath
+                $warningStatus = 'manual_action_required'
+                break
+            }
             if (Test-WingetPackagePresent -WingetPath $wingetPath -Id $Id -AppxName $AppxName -Verify $Verify) {
                 Show-Success -Message "$Id is installed and verified."
                 return
@@ -1000,6 +1184,759 @@ function Install-ChocoPackage {
         Add-StepWarning -Item $Id -Message "Failed to install (choco) ${Id}: $($_.Exception.Message). Log: $logPath"
         $global:ChocoFailures += $Id
     }
+}
+
+function Test-TrustedProgramPath {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [string]$Root = (Get-NativeProgramFilesPath)
+    )
+    try {
+        $fullPath = [IO.Path]::GetFullPath($Path)
+        $fullRoot = [IO.Path]::GetFullPath($Root).TrimEnd('\')
+        if (-not $fullPath.StartsWith($fullRoot + '\', [StringComparison]::OrdinalIgnoreCase) -and
+            -not [string]::Equals($fullPath.TrimEnd('\'), $fullRoot, [StringComparison]::OrdinalIgnoreCase)) {
+            return $false
+        }
+
+        $trustedOwners = @(
+            'S-1-5-32-544',
+            'S-1-5-18',
+            'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+        )
+        $dangerousRights =
+            [Security.AccessControl.FileSystemRights]::Write -bor
+            [Security.AccessControl.FileSystemRights]::Delete -bor
+            [Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor
+            [Security.AccessControl.FileSystemRights]::ChangePermissions -bor
+            [Security.AccessControl.FileSystemRights]::TakeOwnership
+        $current = $fullPath
+        while ($true) {
+            if (-not (Test-Path -LiteralPath $current)) { return $false }
+            $item = Get-Item -LiteralPath $current -Force -ErrorAction Stop
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
+            $acl = Get-Acl -LiteralPath $current -ErrorAction Stop
+            $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+            if ($trustedOwners -notcontains $owner) { return $false }
+            foreach ($ace in $acl.Access) {
+                if ($ace.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow -or
+                    $ace.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) {
+                    continue
+                }
+                $rights = [Security.AccessControl.FileSystemRights]$ace.FileSystemRights
+                if (($rights -band $dangerousRights) -eq 0) { continue }
+                $sid = $ace.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
+                if ($trustedOwners -notcontains $sid) { return $false }
+            }
+            if ([string]::Equals(
+                    $current.TrimEnd('\'),
+                    $fullRoot,
+                    [StringComparison]::OrdinalIgnoreCase
+                )) {
+                break
+            }
+            $parent = Split-Path -Parent $current
+            if ([string]::IsNullOrWhiteSpace($parent) -or $parent -eq $current) { return $false }
+            $current = $parent
+        }
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Get-UninstallExecutablePath {
+    param([Parameter(Mandatory)][string]$CommandLine)
+    $command = $CommandLine.Trim()
+    $candidate = $null
+    if ($command.StartsWith('"')) {
+        $closingQuote = $command.IndexOf('"', 1)
+        if ($closingQuote -lt 2) { return $null }
+        $candidate = $command.Substring(1, $closingQuote - 1)
+    } elseif ($command -match '^(?<exe>.*?unins[^\\\s]*\.exe)(?:\s|$)') {
+        $candidate = $Matches['exe']
+    }
+    if ([string]::IsNullOrWhiteSpace($candidate)) { return $null }
+    try { return [IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($candidate)) }
+    catch { return $null }
+}
+
+function Get-GitArm64ReplacementPlan {
+    $nativeProgramFiles = Get-NativeProgramFilesPath
+    $gitRoot = Join-Path $nativeProgramFiles 'Git'
+    $gitExe = Join-Path $gitRoot 'cmd\git.exe'
+    if (-not (Test-Path -LiteralPath $gitExe -PathType Leaf)) {
+        $registeredGit = @(Get-ItemProperty -Path @(
+                'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+            ) -ErrorAction SilentlyContinue | Where-Object {
+                $_.PSChildName -eq 'Git_is1' -or $_.DisplayName -eq 'Git'
+            })
+        $resolvedGit = Get-Command git -CommandType Application `
+            -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($resolvedGit -or $registeredGit.Count -gt 0) {
+            $evidence = @()
+            if ($resolvedGit) { $evidence += "PATH=$($resolvedGit.Source)" }
+            if ($registeredGit.Count -gt 0) {
+                $evidence += "registrations=$($registeredGit.PSChildName -join ',')"
+            }
+            return [pscustomobject]@{
+                State = 'other-existing'
+                Force = $false
+                Allowed = $false
+                Path = $gitExe
+                Reason = "Git exists outside the verified native Program Files path ($($evidence -join '; ')); WinGet was not allowed to auto-upgrade an unverified installation."
+            }
+        }
+        return [pscustomobject]@{
+            State = 'missing'
+            Force = $false
+            Allowed = $true
+            Path = $gitExe
+            Reason = 'Git is not installed in the native Program Files location.'
+        }
+    }
+
+    $architecture = Get-PeFileArchitecture -Path $gitExe
+    if ($architecture -eq 'ARM64') {
+        return [pscustomobject]@{
+            State = 'native'
+            Force = $false
+            Allowed = $true
+            Path = $gitExe
+            Reason = 'Git is already ARM64-native.'
+        }
+    }
+
+    $reason = $null
+    if (-not (Test-TrustedProgramPath -Path $gitExe)) {
+        $reason = "The existing '$gitExe' is not in a trusted Program Files path."
+    } else {
+        $entryPath = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Git_is1'
+        if (-not (Test-Path -LiteralPath $entryPath)) {
+            $reason = "The required '$entryPath' registration is missing."
+        } else {
+            $entry = Get-ItemProperty -LiteralPath $entryPath -ErrorAction Stop
+            $expectedRoot = [IO.Path]::GetFullPath($gitRoot).TrimEnd('\')
+            $installLocation = if ($entry.InstallLocation) {
+                [IO.Path]::GetFullPath([string]$entry.InstallLocation).TrimEnd('\')
+            } else {
+                $null
+            }
+            $appPath = if ($entry.PSObject.Properties['Inno Setup: App Path']) {
+                [IO.Path]::GetFullPath([string]$entry.'Inno Setup: App Path').TrimEnd('\')
+            } else {
+                $null
+            }
+            if (-not [string]::Equals($installLocation, $expectedRoot, [StringComparison]::OrdinalIgnoreCase) -or
+                -not [string]::Equals($appPath, $expectedRoot, [StringComparison]::OrdinalIgnoreCase)) {
+                $reason = "Git uninstall registration does not point to '$expectedRoot'."
+            } else {
+                $uninstallExe = Get-UninstallExecutablePath -CommandLine ([string]$entry.UninstallString)
+                $gitRootPrefix = $expectedRoot + '\'
+                if ([string]::IsNullOrWhiteSpace($uninstallExe) -or
+                    -not $uninstallExe.StartsWith($gitRootPrefix, [StringComparison]::OrdinalIgnoreCase) -or
+                    [IO.Path]::GetFileName($uninstallExe) -notmatch '^unins[^\\]*\.exe$' -or
+                    -not (Test-Path -LiteralPath $uninstallExe -PathType Leaf) -or
+                    -not (Test-TrustedProgramPath -Path $uninstallExe)) {
+                    $reason = "Git uninstall executable is missing, untrusted, or outside '$expectedRoot'."
+                }
+            }
+        }
+    }
+    if ($reason) {
+        return [pscustomobject]@{
+            State = 'unsafe-existing'
+            Force = $false
+            Allowed = $false
+            Path = $gitExe
+            Reason = $reason
+        }
+    }
+    return [pscustomobject]@{
+        State = 'emulated'
+        Force = $true
+        Allowed = $true
+        Path = $gitExe
+        Reason = "Existing Git is $architecture and is safe to replace."
+    }
+}
+
+function Test-WindowsPathAllowsTrustedWrite {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [switch]$AllowAuthenticatedCreateDirectoriesAtRoot
+    )
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
+        $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+        $trustedOwners = @(
+            'S-1-5-32-544',
+            'S-1-5-18',
+            'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+        )
+        if ($trustedOwners -notcontains $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) {
+            return $false
+        }
+
+        $dangerousRights =
+            [Security.AccessControl.FileSystemRights]::Write -bor
+            [Security.AccessControl.FileSystemRights]::Delete -bor
+            [Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor
+            [Security.AccessControl.FileSystemRights]::ChangePermissions -bor
+            [Security.AccessControl.FileSystemRights]::TakeOwnership
+        foreach ($ace in $acl.Access) {
+            if ($ace.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow -or
+                $ace.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) {
+                continue
+            }
+            $rights = [Security.AccessControl.FileSystemRights]$ace.FileSystemRights
+            $dangerous = $rights -band $dangerousRights
+            if ($dangerous -eq 0) { continue }
+            $sid = $ace.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
+            if ($trustedOwners -contains $sid) { continue }
+            if ($AllowAuthenticatedCreateDirectoriesAtRoot -and
+                $sid -eq 'S-1-5-11' -and
+                $dangerous -eq [Security.AccessControl.FileSystemRights]::CreateDirectories) {
+                continue
+            }
+            return $false
+        }
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Test-TerraformDestinationSecurity {
+    $nativeProgramFiles = Get-NativeProgramFilesPath
+    $targetDirectory = Join-Path $nativeProgramFiles 'Terraform'
+    $root = [IO.Path]::GetPathRoot($nativeProgramFiles)
+    if (-not (Test-WindowsPathAllowsTrustedWrite -Path $root -AllowAuthenticatedCreateDirectoriesAtRoot)) {
+        return $false
+    }
+    if (-not (Test-WindowsPathAllowsTrustedWrite -Path $nativeProgramFiles)) {
+        return $false
+    }
+    if ((Test-Path -LiteralPath $targetDirectory) -and
+        -not (Test-WindowsPathAllowsTrustedWrite -Path $targetDirectory)) {
+        return $false
+    }
+    $targetExecutable = Join-Path $targetDirectory 'terraform.exe'
+    if ((Test-Path -LiteralPath $targetExecutable) -and
+        -not (Test-WindowsPathAllowsTrustedWrite -Path $targetExecutable)) {
+        return $false
+    }
+    return $true
+}
+
+function Set-StandardProgramFilesAcl {
+    param([Parameter(Mandatory)][string]$Path)
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Program Files target is a reparse point: $Path"
+    }
+    $adminsSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+    $systemSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+    $usersSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
+    $authenticatedUsersSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-11')
+    $acl = if ($item.PSIsContainer) {
+        [Security.AccessControl.DirectorySecurity]::new()
+    } else {
+        [Security.AccessControl.FileSecurity]::new()
+    }
+    $acl.SetOwner($adminsSid)
+    $acl.SetAccessRuleProtection($true, $false)
+    $inheritance = if ($item.PSIsContainer) {
+        [Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'
+    } else {
+        [Security.AccessControl.InheritanceFlags]::None
+    }
+    $propagation = [Security.AccessControl.PropagationFlags]::None
+    foreach ($sid in @($adminsSid, $systemSid)) {
+        $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+            $sid,
+            [Security.AccessControl.FileSystemRights]::FullControl,
+            $inheritance,
+            $propagation,
+            [Security.AccessControl.AccessControlType]::Allow
+        )
+        $acl.AddAccessRule($rule)
+    }
+    foreach ($sid in @($usersSid, $authenticatedUsersSid)) {
+        $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+            $sid,
+            [Security.AccessControl.FileSystemRights]::ReadAndExecute,
+            $inheritance,
+            $propagation,
+            [Security.AccessControl.AccessControlType]::Allow
+        )
+        $acl.AddAccessRule($rule)
+    }
+    Set-Acl -LiteralPath $Path -AclObject $acl -ErrorAction Stop
+}
+
+function Get-TerraformSha256 {
+    param(
+        [Parameter(Mandatory)][string]$SumsPath,
+        [Parameter(Mandatory)][string]$FileName
+    )
+    $pattern = '^(?<hash>[A-Fa-f0-9]{64})\s+\*?' + [regex]::Escape($FileName) + '\s*$'
+    $matches = @(Get-Content -LiteralPath $SumsPath -ErrorAction Stop |
+        Where-Object { $_ -match $pattern } |
+        ForEach-Object { $Matches['hash'].ToUpperInvariant() })
+    if ($matches.Count -ne 1) {
+        throw "Expected exactly one SHA-256 entry for '$FileName' in '$SumsPath'; found $($matches.Count)."
+    }
+    return $matches[0]
+}
+
+function Get-TerraformMachinePathUpdate {
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string]$RawPath,
+        [Parameter(Mandatory)][string]$TargetDirectory
+    )
+    $targetDirectory = [IO.Path]::GetFullPath($TargetDirectory).TrimEnd('\')
+    $entries = @($RawPath -split ';' | Where-Object {
+            -not [string]::IsNullOrWhiteSpace($_)
+        })
+    $kept = @($entries | Where-Object {
+        [string]::Equals(
+            [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\'),
+            $targetDirectory,
+            [StringComparison]::OrdinalIgnoreCase
+        ) -eq $false
+    })
+
+    $insertAt = $kept.Count
+    for ($index = 0; $index -lt $kept.Count; $index++) {
+        $expanded = [Environment]::ExpandEnvironmentVariables($kept[$index]).Trim().Trim('"')
+        $isWinGetPath = $expanded -match '(?i)\\WinGet\\(?:Links|Packages)(?:\\|$)'
+        $containsTerraform = if (-not [string]::IsNullOrWhiteSpace($expanded)) {
+            Test-Path -LiteralPath (Join-Path $expanded 'terraform.exe') -PathType Leaf
+        } else {
+            $false
+        }
+        if ($isWinGetPath -or $containsTerraform) {
+            $insertAt = $index
+            break
+        }
+    }
+    $updatedEntries = [Collections.Generic.List[string]]::new()
+    for ($index = 0; $index -lt $insertAt; $index++) {
+        $updatedEntries.Add([string]$kept[$index])
+    }
+    $updatedEntries.Add($targetDirectory)
+    for ($index = $insertAt; $index -lt $kept.Count; $index++) {
+        $updatedEntries.Add([string]$kept[$index])
+    }
+    return $updatedEntries -join ';'
+}
+
+function Set-TerraformMachinePath {
+    $targetDirectory = Join-Path (Get-NativeProgramFilesPath) 'Terraform'
+    $environmentKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
+        'SYSTEM\CurrentControlSet\Control\Session Manager\Environment',
+        $true
+    )
+    if (-not $environmentKey) { throw 'Could not open the machine Environment registry key.' }
+    try {
+        $valueKind = $environmentKey.GetValueKind('Path')
+        if ($valueKind -notin @(
+                [Microsoft.Win32.RegistryValueKind]::String,
+                [Microsoft.Win32.RegistryValueKind]::ExpandString
+            )) {
+            throw "Machine PATH has unsupported registry kind '$valueKind'."
+        }
+        $rawPath = [string]$environmentKey.GetValue(
+            'Path',
+            '',
+            [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
+        )
+        $updatedPath = Get-TerraformMachinePathUpdate -RawPath $rawPath `
+            -TargetDirectory $targetDirectory
+        if ($rawPath -ne $updatedPath) {
+            $environmentKey.SetValue('Path', $updatedPath, $valueKind)
+        }
+        $verifiedKind = $environmentKey.GetValueKind('Path')
+        $verifiedPath = [string]$environmentKey.GetValue(
+            'Path',
+            '',
+            [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
+        )
+        if ($verifiedKind -ne $valueKind -or $verifiedPath -ne $updatedPath) {
+            throw 'Machine PATH or its registry value kind did not verify after the Terraform update.'
+        }
+        return $updatedPath
+    } finally {
+        $environmentKey.Dispose()
+    }
+}
+
+function Get-WinGetTerraformRegistration {
+    $registrations = @()
+    foreach ($uninstallRoot in @(
+            'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+            'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+        )) {
+        $registrations += Get-ItemProperty -Path $uninstallRoot -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.PSChildName -like 'Hashicorp.Terraform_Microsoft.Winget.Source_*' -and
+                $_.UninstallString -match '(?i)\bwinget\s+uninstall\s+--product-code\b' -and
+                $_.UninstallString -match (
+                    '(?i)--product-code\s+"?' +
+                    [regex]::Escape([string]$_.PSChildName) +
+                    '"?(?:\s|$)'
+                )
+            } | ForEach-Object {
+                $scope = if ([string]$_.PSPath -like '*HKEY_LOCAL_MACHINE*') {
+                    'machine'
+                } else {
+                    'user'
+                }
+                [pscustomobject]@{
+                    ProductCode = [string]$_.PSChildName
+                    Scope = $scope
+                    InstallLocation = [string]$_.InstallLocation
+                    UninstallString = [string]$_.UninstallString
+                    PackageIdentifier = [string]$_.WinGetPackageIdentifier
+                    SourceIdentifier = [string]$_.WinGetSourceIdentifier
+                    InstallerType = [string]$_.WinGetInstallerType
+                }
+            }
+    }
+    if ($registrations.Count -ne 1) {
+        return [pscustomobject]@{
+            Found = $registrations.Count
+            Verified = $false
+            Reason = "Expected exactly one WinGet Terraform registration; found $($registrations.Count)."
+        }
+    }
+
+    $registration = $registrations[0]
+    if ($registration.PackageIdentifier -cne 'Hashicorp.Terraform' -or
+        $registration.SourceIdentifier -notmatch '^Microsoft\.Winget\.Source_' -or
+        $registration.InstallerType -ine 'portable') {
+        $registration | Add-Member -NotePropertyName Verified -NotePropertyValue $false
+        $registration | Add-Member -NotePropertyName Reason -NotePropertyValue `
+            "The uninstall registration is not uniquely identified as a Microsoft winget portable Hashicorp.Terraform install (id='$($registration.PackageIdentifier)', source='$($registration.SourceIdentifier)', type='$($registration.InstallerType)')."
+        $registration | Add-Member -NotePropertyName Found -NotePropertyValue 1
+        return $registration
+    }
+    if ([string]::IsNullOrWhiteSpace($registration.InstallLocation) -or
+        -not [IO.Path]::IsPathFullyQualified($registration.InstallLocation)) {
+        $registration | Add-Member -NotePropertyName Verified -NotePropertyValue $false
+        $registration | Add-Member -NotePropertyName Reason -NotePropertyValue `
+            'The WinGet Terraform InstallLocation is missing or not fully qualified.'
+        $registration | Add-Member -NotePropertyName Found -NotePropertyValue 1
+        return $registration
+    }
+    $installLocation = [IO.Path]::GetFullPath($registration.InstallLocation)
+    $packagesRoot = if ($registration.Scope -eq 'machine') {
+        Join-Path (Get-NativeProgramFilesPath) 'WinGet\Packages'
+    } else {
+        Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
+    }
+    $packagesPrefix = [IO.Path]::GetFullPath($packagesRoot).TrimEnd('\') + '\'
+    if (-not $installLocation.StartsWith(
+            $packagesPrefix,
+            [StringComparison]::OrdinalIgnoreCase
+        )) {
+        $registration | Add-Member -NotePropertyName Verified -NotePropertyValue $false
+        $registration | Add-Member -NotePropertyName Reason -NotePropertyValue `
+            "The WinGet Terraform InstallLocation '$installLocation' is outside '$packagesPrefix'."
+        $registration | Add-Member -NotePropertyName Found -NotePropertyValue 1
+        return $registration
+    }
+    $currentPath = $installLocation
+    $pathsChecked = @()
+    while ($true) {
+        if ($currentPath -ieq [IO.Path]::GetPathRoot($currentPath) -and
+            -not $currentPath.StartsWith(
+                $packagesPrefix,
+                [StringComparison]::OrdinalIgnoreCase
+            )) {
+            break
+        }
+        $pathsChecked += $currentPath
+        try {
+            $pathItem = Get-Item -LiteralPath $currentPath -Force -ErrorAction Stop
+            if ($pathItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                $registration | Add-Member -NotePropertyName Verified -NotePropertyValue $false
+                $registration | Add-Member -NotePropertyName Reason -NotePropertyValue `
+                    "The WinGet Terraform package path crosses a reparse point at '$currentPath'."
+                $registration | Add-Member -NotePropertyName Found -NotePropertyValue 1
+                return $registration
+            }
+        } catch {
+            $registration | Add-Member -NotePropertyName Verified -NotePropertyValue $false
+            $registration | Add-Member -NotePropertyName Reason -NotePropertyValue `
+                "Could not inspect the WinGet Terraform package path '$currentPath': $($_.Exception.Message)"
+            $registration | Add-Member -NotePropertyName Found -NotePropertyValue 1
+            return $registration
+        }
+        if ([string]::Equals(
+                $currentPath.TrimEnd('\'),
+                $packagesPrefix.TrimEnd('\'),
+                [StringComparison]::OrdinalIgnoreCase
+            )) {
+            break
+        }
+        $parent = Split-Path -Parent $currentPath
+        if ([string]::IsNullOrWhiteSpace($parent) -or $parent -eq $currentPath) {
+            break
+        }
+        $currentPath = $parent
+    }
+    if (-not ($pathsChecked | Where-Object {
+            [string]::Equals(
+                $_.TrimEnd('\'),
+                $packagesPrefix.TrimEnd('\'),
+                [StringComparison]::OrdinalIgnoreCase
+            )
+        } | Select-Object -First 1)) {
+        $registration | Add-Member -NotePropertyName Verified -NotePropertyValue $false
+        $registration | Add-Member -NotePropertyName Reason -NotePropertyValue `
+            "The WinGet Terraform package path could not be bounded to '$packagesPrefix'."
+        $registration | Add-Member -NotePropertyName Found -NotePropertyValue 1
+        return $registration
+    }
+    $packageDatabase = Join-Path $installLocation `
+        ($registration.ProductCode + '.db')
+    try {
+        $databaseItem = Get-Item -LiteralPath $packageDatabase -Force `
+            -ErrorAction Stop
+        if ($databaseItem.PSIsContainer -or
+            $databaseItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'the WinGet portable package database is a directory or reparse point'
+        }
+    } catch {
+        $registration | Add-Member -NotePropertyName Verified -NotePropertyValue $false
+        $registration | Add-Member -NotePropertyName Reason -NotePropertyValue `
+            "The registered WinGet portable package database could not be verified at '$packageDatabase': $($_.Exception.Message)"
+        $registration | Add-Member -NotePropertyName Found -NotePropertyValue 1
+        return $registration
+    }
+    $executable = Join-Path $installLocation 'terraform.exe'
+    try {
+        $item = Get-Item -LiteralPath $executable -Force -ErrorAction Stop
+        if ($item.PSIsContainer -or
+            $item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'terraform.exe is a directory or reparse point.'
+        }
+        $architecture = Get-PeFileArchitecture -Path $executable
+    } catch {
+        $registration | Add-Member -NotePropertyName Verified -NotePropertyValue $false
+        $registration | Add-Member -NotePropertyName Reason -NotePropertyValue `
+            "Could not verify the registered WinGet Terraform executable: $($_.Exception.Message)"
+        $registration | Add-Member -NotePropertyName Found -NotePropertyValue 1
+        return $registration
+    }
+    $registration | Add-Member -NotePropertyName Executable -NotePropertyValue $executable
+    $registration | Add-Member -NotePropertyName Architecture -NotePropertyValue $architecture
+    $registration | Add-Member -NotePropertyName Verified -NotePropertyValue $true
+    $registration | Add-Member -NotePropertyName Reason -NotePropertyValue $null
+    $registration | Add-Member -NotePropertyName Found -NotePropertyValue 1
+    return $registration
+}
+
+function Test-TerraformExecutableVersion {
+    param([Parameter(Mandatory)][string]$Path)
+    $result = Invoke-ProcessWithTimeout -FilePath $Path -ArgumentList @('version') `
+        -TimeoutMilliseconds 30000
+    return $result.ExitCode -eq 0 -and (($result.Output -join "`n") -match 'Terraform v')
+}
+
+function Install-TerraformArm64 {
+    Show-Section -Message "Install Terraform ARM64" -Emoji "🌍" -Color "Green"
+    $directory = $null
+    try {
+        if ((Get-HostCpuArchitecture) -ne 'ARM64') {
+            throw 'Install-TerraformArm64 is only valid on ARM64 hosts.'
+        }
+        if (-not (Test-TerraformDestinationSecurity)) {
+            throw 'Terraform destination ACL/reparse-point validation failed; no files were changed.'
+        }
+
+        $targetDirectory = Join-Path (Get-NativeProgramFilesPath) 'Terraform'
+        $targetExecutable = Join-Path $targetDirectory 'terraform.exe'
+        $targetReady = $false
+        if (Test-Path -LiteralPath $targetExecutable -PathType Leaf) {
+            Set-StandardProgramFilesAcl -Path $targetDirectory
+            Set-StandardProgramFilesAcl -Path $targetExecutable
+            $targetReady = (Get-PeFileArchitecture -Path $targetExecutable) -eq 'ARM64' -and
+                (Test-TerraformExecutableVersion -Path $targetExecutable)
+        }
+
+        if (-not $targetReady) {
+            $release = Invoke-RestMethod -UseBasicParsing `
+                -Uri 'https://api.releases.hashicorp.com/v1/releases/terraform/latest' `
+                -ErrorAction Stop
+            $builds = @($release.builds | Where-Object {
+                    $_.os -eq 'windows' -and $_.arch -eq 'arm64'
+                })
+            if ($builds.Count -ne 1) {
+                throw "HashiCorp returned $($builds.Count) Windows ARM64 Terraform builds."
+            }
+            $downloadUri = [uri]$builds[0].url
+            $sumsUri = [uri]$release.url_shasums
+            foreach ($uri in @($downloadUri, $sumsUri)) {
+                if (-not $uri.IsAbsoluteUri -or $uri.Scheme -ine 'https' -or
+                    $uri.Host -ine 'releases.hashicorp.com') {
+                    throw "HashiCorp returned an unexpected Terraform URL: $uri"
+                }
+            }
+
+            $directory = New-ProtectedInstallerDirectory -Prefix 'CiEnvironmentTerraformArm64'
+            $archiveName = [IO.Path]::GetFileName($downloadUri.LocalPath)
+            if ($archiveName -notmatch '^terraform_.+_windows_arm64\.zip$') {
+                throw "Unexpected Terraform ARM64 archive name: $archiveName"
+            }
+            $sumsPath = New-ProtectedInstallerFile -Directory $directory -Name `
+                ([IO.Path]::GetFileName($sumsUri.LocalPath))
+            [void](Invoke-VerifiedHttpsDownload `
+                -Uri $sumsUri.AbsoluteUri `
+                -Destination $sumsPath `
+                -AllowedHosts @('releases.hashicorp.com'))
+            $expectedHash = Get-TerraformSha256 -SumsPath $sumsPath -FileName $archiveName
+            $archivePath = New-ProtectedInstallerFile -Directory $directory -Name $archiveName
+            [void](Invoke-VerifiedHttpsDownload `
+                -Uri $downloadUri.AbsoluteUri `
+                -Destination $archivePath `
+                -AllowedHosts @('releases.hashicorp.com'))
+            $actualHash = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256 -ErrorAction Stop).Hash
+            if ($actualHash -ne $expectedHash) {
+                throw "Terraform ARM64 archive SHA-256 mismatch (expected $expectedHash, got $actualHash)."
+            }
+
+            $extractDirectory = New-ProtectedInstallerDirectory -Parent $directory -Prefix 'extract'
+            Expand-Archive -LiteralPath $archivePath -DestinationPath $extractDirectory -Force -ErrorAction Stop
+            $stagedExecutable = Join-Path $extractDirectory 'terraform.exe'
+            if (-not (Test-Path -LiteralPath $stagedExecutable -PathType Leaf)) {
+                throw "Terraform archive did not contain terraform.exe: $archiveName"
+            }
+            Set-ProtectedInstallerAcl -Path $stagedExecutable
+            if ((Get-PeFileArchitecture -Path $stagedExecutable) -ne 'ARM64') {
+                throw "Downloaded Terraform executable is not ARM64: $stagedExecutable"
+            }
+            if (-not (Test-TerraformExecutableVersion -Path $stagedExecutable)) {
+                throw 'Downloaded Terraform ARM64 executable did not run successfully.'
+            }
+
+            if (-not (Test-Path -LiteralPath $targetDirectory -PathType Container)) {
+                [IO.Directory]::CreateDirectory($targetDirectory) | Out-Null
+            }
+            Set-StandardProgramFilesAcl -Path $targetDirectory
+            $candidate = Join-Path $targetDirectory ("terraform-{0}.tmp.exe" -f ([guid]::NewGuid().ToString('N')))
+            $hadTarget = Test-Path -LiteralPath $targetExecutable -PathType Leaf
+            try {
+                Copy-Item -LiteralPath $stagedExecutable -Destination $candidate -ErrorAction Stop
+                Set-StandardProgramFilesAcl -Path $candidate
+                if ((Get-PeFileArchitecture -Path $candidate) -ne 'ARM64' -or
+                    -not (Test-TerraformExecutableVersion -Path $candidate)) {
+                    throw 'Terraform ARM64 candidate did not verify after staging.'
+                }
+                if ($hadTarget) {
+                    [IO.File]::Replace($candidate, $targetExecutable, [NullString]::Value)
+                } else {
+                    [IO.File]::Move($candidate, $targetExecutable, $false)
+                }
+                Set-StandardProgramFilesAcl -Path $targetExecutable
+                if ((Get-PeFileArchitecture -Path $targetExecutable) -ne 'ARM64' -or
+                    -not (Test-TerraformExecutableVersion -Path $targetExecutable)) {
+                    throw 'Final Terraform ARM64 executable did not verify.'
+                }
+            } finally {
+                Remove-Item -LiteralPath $candidate -Force -ErrorAction SilentlyContinue
+            }
+        }
+
+        if (-not (Test-TerraformDestinationSecurity)) {
+            throw 'Terraform destination became unsafe after installation.'
+        }
+        [void](Set-TerraformMachinePath)
+        $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' +
+            [Environment]::GetEnvironmentVariable('Path', 'User')
+
+        $resolvedBeforeCleanup = Get-Command terraform -CommandType Application -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+        if (-not $resolvedBeforeCleanup -or
+            [IO.Path]::GetFullPath($resolvedBeforeCleanup.Source) -ine
+                [IO.Path]::GetFullPath($targetExecutable) -or
+            (Get-PeFileArchitecture -Path $resolvedBeforeCleanup.Source) -ne 'ARM64') {
+            Add-StepWarning -Item 'Hashicorp.Terraform' -Status 'manual_action_required' `
+                -Message "Terraform ARM64 was installed, but PATH still resolves to '$($resolvedBeforeCleanup.Source)'."
+        }
+
+        $wingetList = Invoke-WingetListWithTimeout -WingetPath $script:WingetPath `
+            -Id 'Hashicorp.Terraform' -TimeoutMilliseconds 10000
+        $wingetPresent = $wingetList.ExitCode -eq 0 -and
+            (($wingetList.Output -join "`n") -match [regex]::Escape('Hashicorp.Terraform'))
+        if ($wingetPresent) {
+            $registration = Get-WinGetTerraformRegistration
+            if ($registration.Verified -and $registration.Architecture -in @('X86', 'X64')) {
+                Show-Info -Message "Removing the uniquely bound $($registration.Architecture) WinGet Terraform product '$($registration.ProductCode)' after the ARM64 install and PATH are ready..." -Emoji "🔄"
+                $uninstallLog = Get-InstallerLogPath -Name 'winget-Hashicorp.Terraform-uninstall'
+                $uninstall = Invoke-ProcessWithTimeout -FilePath $script:WingetPath `
+                    -ArgumentList @(
+                        'uninstall', '--product-code', $registration.ProductCode,
+                        '--scope', $registration.Scope, '--source', 'winget', '--silent',
+                        '--accept-source-agreements', '--disable-interactivity'
+                    ) -TimeoutMilliseconds 300000
+                Set-Content -LiteralPath $uninstallLog `
+                    -Value (($uninstall.Output | ForEach-Object { [string]$_ }) -join [Environment]::NewLine) `
+                    -Encoding utf8
+                if ($uninstall.ExitCode -ne 0) {
+                    Add-StepWarning -Item 'Hashicorp.Terraform' -Status 'manual_action_required' `
+                        -Message "WinGet could not remove the verified old non-ARM64 Terraform (exit $($uninstall.ExitCode)). Log: $uninstallLog"
+                }
+            } else {
+                Add-StepWarning -Item 'Hashicorp.Terraform' -Status 'manual_action_required' `
+                    -Message "ARM64 Terraform is active first on PATH. WinGet also reports Hashicorp.Terraform, but its old registration could not be safely identified: $($registration.Reason). It was left installed."
+            }
+        }
+
+        $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' +
+            [Environment]::GetEnvironmentVariable('Path', 'User')
+        $resolved = Get-Command terraform -CommandType Application -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+        if (-not $resolved -or
+            [IO.Path]::GetFullPath($resolved.Source) -ine
+                [IO.Path]::GetFullPath($targetExecutable) -or
+            (Get-PeFileArchitecture -Path $resolved.Source) -ne 'ARM64') {
+            throw "PATH did not resolve to the verified ARM64 Terraform at '$targetExecutable'."
+        }
+        Show-Success -Message "Terraform ARM64 is installed and resolves from $targetExecutable."
+    } catch {
+        Add-StepWarning -Item 'Hashicorp.Terraform' -Status 'manual_action_required' `
+            -Message "Terraform ARM64 setup failed: $($_.Exception.Message)"
+        $global:WingetFailures += 'Hashicorp.Terraform'
+    } finally {
+        if ($directory) {
+            Remove-Item -LiteralPath $directory -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Select-SayItReleaseAsset {
+    param(
+        [Parameter(Mandatory)][object[]]$Assets,
+        [bool]$IsArm64
+    )
+    if ($IsArm64) {
+        $arm64 = @($Assets | Where-Object {
+                    $_.name -match '(?i)(?:arm64|aarch64).*\.msi$'
+            })
+        if ($arm64.Count -gt 0) { return $arm64 | Select-Object -First 1 }
+        Show-Info -Message "No Windows ARM64 SayIt MSI is published for this release; using the x64 MSI under Windows emulation." -Emoji "ℹ️"
+    }
+    $x64 = @($Assets | Where-Object {
+        $_.name -match '(?i)(?:x64|x86_64).*\.msi$'
+    })
+    return $x64 | Select-Object -First 1
 }
 
 Show-Section -NoNumber -Message "Step 3: System and Environment Setup" -Emoji "🛠️" -Color "Magenta"
@@ -1257,6 +2194,8 @@ Show-Section -Message "Install Chocolatey and Packages" -Emoji "🍫" -Color "Gr
 # skip heavy-loading software. Add hostnames to $powerfulHosts to treat them as powerful.
 $powerfulHosts = @('MONEY-PC', 'MONEY-SLS2')
 $isPowerfulPc  = $powerfulHosts -contains $env:COMPUTERNAME
+$hostArchitecture = Get-HostCpuArchitecture
+Show-Info -Message "Detected host CPU architecture: $hostArchitecture" -Emoji "🧭"
 if ($isPowerfulPc) {
     Show-Info -Message "Host '$env:COMPUTERNAME' is a powerful workstation; installing the full (heavy) toolset." -Emoji "💪"
 } else {
@@ -1267,12 +2206,10 @@ Set-ExecutionPolicy Bypass -Scope Process -Force; iex ((New-Object System.Net.We
 
 # Only packages that WinGet cannot cleanly provide stay on Chocolatey:
 #   - nerd-fonts-hack: WinGet has no Nerd-patched Hack font (only the unpatched SourceFoundry.HackFonts)
-#   - git.install: preserves /NoShellIntegration (WinGet has no reliable equivalent switch)
 #   - dotnetcore-2.1/2.2-sdk: not available in WinGet (both are EOL)
 $global:ChocoFailures = @()
 $script:ChocoIndex = 0
 Install-ChocoPackage -Id "nerd-fonts-hack"
-Install-ChocoPackage -Id "git.install" -ExtraArgs @("--params", "/NoShellIntegration")
 # Heavy / powerful-host-only: the EOL .NET Core 2.1/2.2 SDKs.
 if ($isPowerfulPc) {
     Install-ChocoPackage -Id "dotnetcore-2.1-sdk"
@@ -1313,7 +2250,8 @@ Install-WingetPackage -Id "Microsoft.DotNet.SDK.8" -Verify {
 Install-WingetPackage -Id "Microsoft.DotNet.SDK.10"
 # Go is required by herdr-auto-title and is small enough for thin-and-light hosts.
 Install-WingetPackage -Id "GoLang.Go"
-Install-WingetPackage -Id "CoreyButler.NVMforWindows"
+# AuthorSoftware.NVMWindows is installed in Step 4 through the verified same-user
+# Medium-integrity bridge. Never run its per-user installer from this elevated WinGet process.
 Install-WingetPackage -Id "Microsoft.OpenJDK.21"
 Install-WingetPackage -Id "Python.Python.3.14"
 
@@ -1324,6 +2262,70 @@ Install-WingetPackage -Id "Starship.Starship"
 Install-WingetPackage -Id "Microsoft.VisualStudioCode"
 
 # --- Git, AI & developer CLI ---
+$gitCustom = '/COMPONENTS="icons,assoc,assoc_sh,scalar,gitlfs" /SKIPIFINUSE'
+$script:TrustedGitPath = $null
+if ($hostArchitecture -eq 'ARM64') {
+    try {
+        $gitPlan = Get-GitArm64ReplacementPlan
+        if (-not $gitPlan.Allowed) {
+            Add-StepWarning -Item 'Git.Git' -Status 'manual_action_required' -Message $gitPlan.Reason
+            $global:WingetFailures += 'Git.Git'
+        } else {
+            if ($gitPlan.Force) {
+                Show-Info -Message "$($gitPlan.Reason) WinGet will replace it with Git.Git ARM64." -Emoji "🔄"
+            }
+            Install-WingetPackage -Id "Git.Git" -Scope "machine" -Custom $gitCustom `
+                -Architecture "arm64" -Force:$gitPlan.Force -TimeoutSeconds 600 -Verify {
+                    $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' +
+                        [Environment]::GetEnvironmentVariable('Path', 'User')
+                    $gitPath = Join-Path (Get-NativeProgramFilesPath) 'Git\cmd\git.exe'
+                    if (-not (Test-Path -LiteralPath $gitPath -PathType Leaf) -or
+                        (Get-PeFileArchitecture -Path $gitPath) -ne 'ARM64') {
+                        return $false
+                    }
+                    $gitCommand = Get-Command git -CommandType Application -ErrorAction SilentlyContinue |
+                        Select-Object -First 1
+                    return $gitCommand -and
+                        [IO.Path]::GetFullPath($gitCommand.Source) -ieq [IO.Path]::GetFullPath($gitPath) -and
+                        (Get-PeFileArchitecture -Path $gitCommand.Source) -eq 'ARM64'
+                }
+        }
+    } catch {
+        Add-StepWarning -Item 'Git.Git' -Status 'manual_action_required' `
+            -Message "Git ARM64 replacement preflight failed safely: $($_.Exception.Message)"
+        $global:WingetFailures += 'Git.Git'
+    }
+} else {
+    Install-WingetPackage -Id "Git.Git" -Scope "machine" -Custom $gitCustom
+}
+try {
+    $candidateGitPath = Join-Path (Get-NativeProgramFilesPath) 'Git\cmd\git.exe'
+    $expectedGitArchitecture = if ($hostArchitecture -eq 'ARM64') {
+        'ARM64'
+    } else {
+        'X64'
+    }
+    $gitSignature = if (Test-Path -LiteralPath $candidateGitPath -PathType Leaf) {
+        Get-AuthenticodeSignature -LiteralPath $candidateGitPath -ErrorAction Stop
+    } else {
+        $null
+    }
+    if ($gitSignature -and
+        $gitSignature.Status -eq 'Valid' -and
+        $gitSignature.SignerCertificate.Subject -match 'Johannes Schindelin' -and
+        (Test-TrustedProgramPath -Path $candidateGitPath) -and
+        (Get-PeFileArchitecture -Path $candidateGitPath) -eq $expectedGitArchitecture) {
+        $script:TrustedGitPath = $candidateGitPath
+    } else {
+        Add-StepWarning -Item 'Git.Git' -Status 'manual_action_required' `
+            -Message "The native Git executable could not be fully trusted for elevated configuration; Git config commands were skipped."
+        $global:WingetFailures += 'Git.Git'
+    }
+} catch {
+    Add-StepWarning -Item 'Git.Git' -Status 'manual_action_required' `
+        -Message "Git post-install trust verification failed: $($_.Exception.Message)"
+    $global:WingetFailures += 'Git.Git'
+}
 Install-WingetPackage -Id "Anthropic.Claude" -InstallerType "msix" -Verify {
     $claudePackage = Get-AppxPackage -Name "Claude" -ErrorAction SilentlyContinue |
         Where-Object { $_.PackageFamilyName -eq 'Claude_pzs8sxrjxfjjc' } |
@@ -1350,7 +2352,11 @@ Install-WingetPackage -Id "TortoiseGit.TortoiseGit"
 Install-WingetPackage -Id "Microsoft.AzureCLI"
 Install-WingetPackage -Id "Microsoft.Azure.FunctionsCoreTools" -Scope "machine"
 Install-WingetPackage -Id "Microsoft.Azure.StorageExplorer"
-Install-WingetPackage -Id "Hashicorp.Terraform" -Scope "machine"
+if ($hostArchitecture -eq 'ARM64') {
+    Install-TerraformArm64
+} else {
+    Install-WingetPackage -Id "Hashicorp.Terraform" -Scope "machine"
+}
 
 # --- Security, crypto & remote access ---
 Install-WingetPackage -Id "AgileBits.1Password"
@@ -1384,7 +2390,19 @@ Install-WingetPackage -Id "9MSPC6MP8FM4" -Source "msstore" -AppxName "Microsoft.
 # Region to Share (Microsoft Store)
 Install-WingetPackage -Id "9N4066W2R5Q4" -Source "msstore" -AppxName "15863TomEnglert.RegionToShare"
 # ShareX replaces the paid, version-pinned Snagit installation.
-Install-WingetPackage -Id "ShareX.ShareX"
+if ($hostArchitecture -eq 'ARM64') {
+    $desktopShareX = Join-Path (Get-NativeProgramFilesPath) 'ShareX\ShareX.exe'
+    if (Test-Path -LiteralPath $desktopShareX -PathType Leaf) {
+        Show-Info -Message "The existing desktop ShareX remains installed; the ARM64 Microsoft Store version will coexist with it." -Emoji "ℹ️"
+    }
+    Install-WingetPackage -Id "9NBLGGH4Z1SP" -Source "msstore" -Verify {
+        $package = Get-AppxPackage -Name '19568ShareX.ShareX' -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+        return $package -and [string]$package.Architecture -eq 'Arm64'
+    }
+} else {
+    Install-WingetPackage -Id "ShareX.ShareX"
+}
 
 # --- Media & entertainment ---
 # Netflix (Microsoft Store)
@@ -1478,8 +2496,8 @@ if (Test-InstalledApplication -DisplayNamePattern 'LittleBigMouse*') {
 }
 
 # Install SayIt (latest GitHub release; not available in WinGet).
-# Use the MSI: SayIt's Tauri updater targets the .msi for windows-x86_64, so installing
-# via MSI keeps the initial install consistent with future auto-updates.
+# Prefer an ARM64 MSI when the release publishes one; otherwise Windows on ARM uses the
+# x64 MSI through Prism until SayIt ships a native Windows ARM64 package.
 Show-Section -Message "Install SayIt" -Emoji "🗣️" -Color "Green"
 if (Test-InstalledApplication -DisplayNamePattern 'SayIt*') {
     Show-Info -Message "SayIt is already installed; skipping." -Emoji "⏭️"
@@ -1487,11 +2505,12 @@ if (Test-InstalledApplication -DisplayNamePattern 'SayIt*') {
     $sayItDirectory = $null
     $sayItFile = $null
     try {
-        $sayItRelease = Invoke-RestMethod -Uri "https://api.github.com/repos/lettucebo/SayIt/releases/latest" -Headers @{ "User-Agent" = "Ci.Environment" }
-        $sayItAsset = $sayItRelease.assets |
-            Where-Object { $_.name -like "*_x64*.msi" } |
-            Select-Object -First 1
-        if (-not $sayItAsset) { throw 'No Windows x64 MSI asset was found in the latest release.' }
+        $sayItRelease = Invoke-RestMethod -UseBasicParsing `
+            -Uri "https://api.github.com/repos/lettucebo/SayIt/releases/latest" `
+            -Headers @{ "User-Agent" = "Ci.Environment" }
+        $sayItAsset = Select-SayItReleaseAsset -Assets @($sayItRelease.assets) `
+            -IsArm64 ($hostArchitecture -eq 'ARM64')
+        if (-not $sayItAsset) { throw 'No supported Windows MSI asset was found in the latest release.' }
         if ($sayItAsset.digest -notmatch '^sha256:([A-Fa-f0-9]{64})$') {
             throw "The release asset '$($sayItAsset.name)' does not publish a SHA-256 digest."
         }
@@ -1500,7 +2519,10 @@ if (Test-InstalledApplication -DisplayNamePattern 'SayIt*') {
         if (-not (Wait-MsiIdle)) { throw 'Windows Installer remained busy for five minutes.' }
         $sayItDirectory = New-ProtectedInstallerDirectory
         $sayItFile = New-ProtectedInstallerFile -Directory $sayItDirectory -Name ([IO.Path]::GetFileName($sayItAsset.name))
-        Invoke-WebRequest -Uri $sayItAsset.browser_download_url -OutFile $sayItFile
+        [void](Invoke-VerifiedHttpsDownload `
+            -Uri ([string]$sayItAsset.browser_download_url) `
+            -Destination $sayItFile `
+            -AllowedHosts @('github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com'))
         $sayItActualHash = (Get-FileHash -Path $sayItFile -Algorithm SHA256).Hash
         if ($sayItActualHash -ne $sayItExpectedHash) {
             throw "SHA-256 mismatch (expected $sayItExpectedHash, got $sayItActualHash)."
@@ -2657,14 +3679,20 @@ try {
 
 # Config GIT
 Show-Section -Message "Configure Git" -Emoji "📝" -Color "Green"
-git config --global user.name "Money Yu"
-git config --global user.email abc12207@gmail.com
-git config --global user.signingkey 871B1DD4A0830BA9897A6AF37240ACACFF6EDB8D
-git config --global commit.gpgsign true
-git config --global gpg.program "C:\Program Files\GnuPG\bin\gpg.exe"
-git config --global core.editor "code --wait"
-# 設定 git status 若有中文不會顯示亂碼
-git config --global core.quotepath false
+if ([string]::IsNullOrWhiteSpace($script:TrustedGitPath)) {
+    Add-StepWarning -Item 'Git.Config' -Status 'manual_action_required' `
+        -Message 'Git configuration was skipped because no trusted native Git executable was available.'
+} else {
+    & $script:TrustedGitPath config --global user.name "Money Yu"
+    & $script:TrustedGitPath config --global user.email abc12207@gmail.com
+    & $script:TrustedGitPath config --global user.signingkey 871B1DD4A0830BA9897A6AF37240ACACFF6EDB8D
+    & $script:TrustedGitPath config --global commit.gpgsign true
+    & $script:TrustedGitPath config --global gpg.program "C:\Program Files\GnuPG\bin\gpg.exe"
+    & $script:TrustedGitPath config --global core.editor "code --wait"
+    # 設定 git status 若有中文不會顯示亂碼
+    & $script:TrustedGitPath config --global core.quotepath false
+    Show-Success -Message "Git configured with trusted executable: $script:TrustedGitPath."
+}
 # 設定 git log 若有中文不會顯示亂碼
 SETX LC_ALL C.UTF-8 /M
 ## https://blog.puckwang.com/post/2019/sign_git_commit_with_gpg/
@@ -2708,7 +3736,7 @@ Show-Info -Message "Add GPG config" -Emoji "🔐"
 $env:UserName
 $gpgPath = "C:\Users\${env:username}\AppData\Roaming\gnupg\gpg-agent.conf"
 Set-GpgAgentCachePolicy -Path $gpgPath
-Show-Success -Message "Git and GPG configured."
+Show-Success -Message "Git and GPG configuration step completed."
 
 ## Install .NET Core Tools
 Show-Section -Message "Install .NET Core Tools" -Emoji "🔧" -Color "Green"

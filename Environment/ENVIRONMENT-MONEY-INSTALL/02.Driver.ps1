@@ -62,6 +62,43 @@ function Add-StepWarning {
     Show-Warning -Message $Message
 }
 
+function Get-HostCpuArchitecture {
+    try {
+        $architecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToUpperInvariant()
+        if ($architecture -in @('ARM64', 'X64', 'X86')) { return $architecture }
+    } catch { }
+
+    $environmentArchitecture = if ($env:PROCESSOR_ARCHITEW6432) {
+        $env:PROCESSOR_ARCHITEW6432
+    } else {
+        $env:PROCESSOR_ARCHITECTURE
+    }
+    switch -Regex ($environmentArchitecture) {
+        '^(?i:ARM64)$' { return 'ARM64' }
+        '^(?i:AMD64|X64)$' { return 'X64' }
+        '^(?i:X86)$' { return 'X86' }
+    }
+    throw "Could not determine the host CPU architecture from '$environmentArchitecture'."
+}
+
+function Get-NativeSystemExecutable {
+    param([Parameter(Mandatory)][string]$Name)
+    $safeName = [IO.Path]::GetFileName($Name)
+    if ($safeName -ne $Name) { throw "Unsafe system executable name: '$Name'" }
+    $directory = if ([Environment]::Is64BitOperatingSystem -and
+        -not [Environment]::Is64BitProcess -and
+        (Test-Path -LiteralPath (Join-Path $env:SystemRoot 'Sysnative') -PathType Container)) {
+        Join-Path $env:SystemRoot 'Sysnative'
+    } else {
+        Join-Path $env:SystemRoot 'System32'
+    }
+    $path = Join-Path $directory $safeName
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        throw "Native system executable was not found at '$path'."
+    }
+    return $path
+}
+
 function Get-ValidatedOrchestratorArtifactPath {
     param([Parameter(Mandatory)][string]$Path)
     if ($env:CI_ENV_ORCHESTRATED -ne '1') { throw 'Orchestrator artifact variables are only accepted during an orchestrated run.' }
@@ -201,6 +238,8 @@ function New-ProtectedInstallerFile {
 Show-Section -Message "Step 2: NVIDIA Driver and Hardware Setup" -Emoji "🎮" -Color "Magenta"
 $scriptStart = Get-Date
 Show-Info -Message ("Current Time: " + $scriptStart) -Emoji "⏰"
+$hostArchitecture = Get-HostCpuArchitecture
+Show-Info -Message "Detected host CPU architecture: $hostArchitecture" -Emoji "🧭"
 
 # Print the Step 2 completion banner + elapsed time. Called at every SUCCESSFUL exit (including the
 # no-GPU / already-current early returns) so the step always reports closure.
@@ -536,6 +575,7 @@ if (-not $recovered) {
 # -------------------------
 # Install Wacom Tablet Driver
 # -------------------------
+# Wacom 6.4.9+ publishes one installer that supports both x64 and ARM64 Windows.
 # Installs the Wacom tablet driver on every host (no hostname gating).
 # Wacom drivers are harmless on machines without a tablet attached, and
 # matching NVIDIA's behavior this runs unconditionally.
@@ -558,6 +598,7 @@ if ($chocoAvailable) {
 # -------------------------
 # Install Logi Options+ (via Qetesh/logi-options-plus-mini)
 # -------------------------
+# Logitech's single installer serves the supported native Windows architecture, including ARM64.
 # Drives the install via the upstream non-interactive PowerShell wrapper:
 #   https://github.com/Qetesh/logi-options-plus-mini
 # Pinned to commit c286c18 ("feat: Support quiet installation, region detection")
@@ -670,15 +711,26 @@ if ($downloadSignature.Status -ne 'Valid' -or $downloadSignature.SignerCertifica
 # -------------------------
 # Replace the generic class driver only when a local L3550 queue still uses it. The official Epson
 # package is pinned by size and SHA-256, then its INF is installed without launching the GUI setup.
+function Get-EpsonL3550DriverInfName {
+    param([Parameter(Mandatory)][string]$Architecture)
+    switch ($Architecture) {
+        'ARM64' { return 'E1BF1BZE.INF' }
+        'X64' { return 'E1WF1BZE.INF' }
+        default { throw "Epson L3550 driver architecture '$Architecture' is not supported." }
+    }
+}
+
 function Install-EpsonL3550Driver {
     $ErrorActionPreference = 'Stop'
     $ConfirmPreference = 'None'
     Show-Section -Message "Install Epson L3550 Genuine Printer Driver" -Emoji "🖨" -Color "Cyan"
 
-    if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') {
-        Show-Info -Message "Host architecture '$env:PROCESSOR_ARCHITECTURE' is not AMD64; skipping Epson L3550 driver." -Emoji "⏭"
+    $hostArchitecture = Get-HostCpuArchitecture
+    if ($hostArchitecture -notin @('X64', 'ARM64')) {
+        Show-Info -Message "Host architecture '$hostArchitecture' has no verified Epson L3550 INF; skipping." -Emoji "⏭"
         return
     }
+    $driverInfName = Get-EpsonL3550DriverInfName -Architecture $hostArchitecture
 
     $classDriver = 'Epson ESC/P-R V4 Class Driver'
     $genuineDriver = 'EPSON L3550 Series'
@@ -772,19 +824,21 @@ function Install-EpsonL3550Driver {
         try { Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop } catch { }
         [IO.Compression.ZipFile]::ExtractToDirectory($installer, $extract)
         Get-ChildItem -LiteralPath $extract -Recurse -Force | ForEach-Object { Set-ProtectedInstallerAcl -Path $_.FullName }
-        $inf = Get-ChildItem -LiteralPath $extract -Recurse -Filter 'E1WF1BZE.INF' -ErrorAction SilentlyContinue | Select-Object -First 1
-        if (-not $inf) { throw "Expected driver INF 'E1WF1BZE.INF' not found in the package." }
+        $inf = Get-ChildItem -LiteralPath $extract -Recurse -Filter $driverInfName `
+            -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $inf) { throw "Expected driver INF '$driverInfName' not found in the package." }
         Show-Success -Message "Extracted signed INF: $($inf.Name)"
 
         Show-Section -Message "Install genuine printer driver" -Emoji "⚙" -Color "Green"
-        $pnputil = Join-Path $env:SystemRoot 'System32\pnputil.exe'
+        $pnputil = Get-NativeSystemExecutable -Name 'pnputil.exe'
         & $pnputil /add-driver "$($inf.FullName)" 2>&1 | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "pnputil /add-driver exited with code $LASTEXITCODE." }
         try {
             Add-PrinterDriver -Name $genuineDriver -Confirm:$false -ErrorAction Stop
         } catch {
             Show-Warning -Message "Add-PrinterDriver failed ($($_.Exception.Message)); retrying via printui /ia."
-            & rundll32.exe printui.dll,PrintUIEntry /ia /m "$genuineDriver" /f "$($inf.FullName)" /q
+            & (Get-NativeSystemExecutable -Name 'rundll32.exe') `
+                printui.dll,PrintUIEntry /ia /m "$genuineDriver" /f "$($inf.FullName)" /q
             Start-Sleep -Seconds 3
             if (-not (Get-PrinterDriver -Name $genuineDriver -ErrorAction SilentlyContinue)) {
                 throw "Driver '$genuineDriver' is still not registered after fallback."

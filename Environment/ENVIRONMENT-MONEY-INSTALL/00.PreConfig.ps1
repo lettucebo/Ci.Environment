@@ -110,6 +110,441 @@ function Write-StepResult {
     }
 }
 
+function Get-HostCpuArchitecture {
+    try {
+        $architecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToUpperInvariant()
+        if ($architecture -in @('ARM64', 'X64', 'X86')) { return $architecture }
+    } catch { }
+
+    $environmentArchitecture = if ($env:PROCESSOR_ARCHITEW6432) {
+        $env:PROCESSOR_ARCHITEW6432
+    } else {
+        $env:PROCESSOR_ARCHITECTURE
+    }
+    switch -Regex ($environmentArchitecture) {
+        '^(?i:ARM64)$' { return 'ARM64' }
+        '^(?i:AMD64|X64)$' { return 'X64' }
+        '^(?i:X86)$' { return 'X86' }
+    }
+    throw "Could not determine the host CPU architecture from '$environmentArchitecture'."
+}
+
+function Get-NativeProgramFilesPath {
+    if (-not [string]::IsNullOrWhiteSpace($env:ProgramW6432)) {
+        return [IO.Path]::GetFullPath($env:ProgramW6432).TrimEnd('\')
+    }
+
+    if ([string]::IsNullOrWhiteSpace($env:ProgramFiles)) {
+        throw 'Could not resolve Program Files.'
+    }
+    return [IO.Path]::GetFullPath($env:ProgramFiles).TrimEnd('\')
+}
+
+function Get-NativeSystemExecutable {
+    param([Parameter(Mandatory)][string]$Name)
+    $safeName = [IO.Path]::GetFileName($Name)
+    if ($safeName -ne $Name) { throw "Unsafe system executable name: '$Name'" }
+    $directory = if ([Environment]::Is64BitOperatingSystem -and
+        -not [Environment]::Is64BitProcess -and
+        (Test-Path -LiteralPath (Join-Path $env:SystemRoot 'Sysnative') -PathType Container)) {
+        Join-Path $env:SystemRoot 'Sysnative'
+    } else {
+        Join-Path $env:SystemRoot 'System32'
+    }
+    $path = Join-Path $directory $safeName
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        throw "Native system executable was not found at '$path'."
+    }
+    return $path
+}
+
+function Get-PeFileArchitecture {
+    param([Parameter(Mandatory)][string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "PE file not found: $Path"
+    }
+    $stream = [IO.File]::Open(
+        $Path,
+        [IO.FileMode]::Open,
+        [IO.FileAccess]::Read,
+        ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+    )
+    try {
+        $reader = New-Object IO.BinaryReader($stream, [Text.Encoding]::ASCII, $true)
+        try {
+            if ($stream.Length -lt 64 -or $reader.ReadUInt16() -ne 0x5A4D) {
+                throw "File is not a valid PE executable: $Path"
+            }
+            $stream.Position = 0x3C
+            $peOffset = $reader.ReadInt32()
+            if ($peOffset -lt 0 -or $peOffset -gt ($stream.Length - 6)) {
+                throw "PE header offset is invalid: $Path"
+            }
+            $stream.Position = $peOffset
+            if ($reader.ReadUInt32() -ne 0x00004550) {
+                throw "PE signature is invalid: $Path"
+            }
+            $machine = $reader.ReadUInt16()
+            switch ($machine) {
+                0x014C { return 'X86' }
+                0x8664 { return 'X64' }
+                0xAA64 { return 'ARM64' }
+                0x01C0 { return 'ARM' }
+                default { throw "Unsupported PE machine value 0x$($machine.ToString('X4')): $Path" }
+            }
+        } finally {
+            $reader.Dispose()
+        }
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+function Get-PowerShell7MsiProducts {
+    $entries = [Collections.Generic.List[object]]::new()
+    foreach ($key in @(
+            'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\',
+            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\'
+        )) {
+        $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
+            [Microsoft.Win32.RegistryHive]::LocalMachine,
+            [Microsoft.Win32.RegistryView]::Registry64
+        )
+        try {
+            $relativePath = $key -replace '^HKLM:\\', '' -replace '\\$', ''
+            $subKey = $baseKey.OpenSubKey($relativePath, $false)
+            if (-not $subKey) { continue }
+            try {
+                foreach ($name in $subKey.GetSubKeyNames()) {
+                    $product = $subKey.OpenSubKey($name, $false)
+                    if (-not $product) { continue }
+                    try {
+                        $entries.Add([pscustomobject]@{
+                            PSChildName = $name
+                            Publisher = [string]$product.GetValue('Publisher')
+                            DisplayName = [string]$product.GetValue('DisplayName')
+                        })
+                    } finally {
+                        $product.Dispose()
+                    }
+                }
+            } finally {
+                $subKey.Dispose()
+            }
+        } finally {
+            $baseKey.Dispose()
+        }
+    }
+    return @(
+        $entries | Where-Object {
+            $_.Publisher -eq 'Microsoft Corporation' -and
+            $_.DisplayName -match '^PowerShell 7(?:-arm64|-x64)?$' -and
+            $_.PSChildName -match '^\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}$'
+        } | ForEach-Object {
+            [pscustomobject]@{
+                ProductCode = [string]$_.PSChildName
+                DisplayName = [string]$_.DisplayName
+                Architecture = if ([string]$_.DisplayName -match '-arm64$') {
+                    'ARM64'
+                } else {
+                    'X64'
+                }
+            }
+        } | Sort-Object ProductCode -Unique
+    )
+}
+
+function New-ProtectedInstallerSecurity {
+    param([bool]$Directory)
+    $adminsSid = New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')
+    $systemSid = New-Object Security.Principal.SecurityIdentifier('S-1-5-18')
+    $acl = if ($Directory) {
+        New-Object Security.AccessControl.DirectorySecurity
+    } else {
+        New-Object Security.AccessControl.FileSecurity
+    }
+    $acl.SetOwner($adminsSid)
+    $acl.SetAccessRuleProtection($true, $false)
+    $inheritance = if ($Directory) {
+        [Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'
+    } else {
+        [Security.AccessControl.InheritanceFlags]::None
+    }
+    $rights = [Security.AccessControl.FileSystemRights]::FullControl
+    $propagation = [Security.AccessControl.PropagationFlags]::None
+    $allow = [Security.AccessControl.AccessControlType]::Allow
+    $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($adminsSid, $rights, $inheritance, $propagation, $allow)))
+    $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($systemSid, $rights, $inheritance, $propagation, $allow)))
+    return $acl
+}
+
+function Set-ProtectedInstallerAcl {
+    param([Parameter(Mandatory)][string]$Path)
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Installer path is a reparse point: $Path"
+    }
+    $acl = New-ProtectedInstallerSecurity -Directory ([bool]$item.PSIsContainer)
+    Set-Acl -LiteralPath $Path -AclObject $acl -ErrorAction Stop
+    $level = if ($item.PSIsContainer) { '(OI)(CI)H' } else { 'H' }
+    & (Get-NativeSystemExecutable -Name 'icacls.exe') $Path /setintegritylevel $level /q | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Could not set High integrity on installer path: $Path"
+    }
+}
+
+function New-ProtectedInstallerDirectory {
+    param(
+        [string]$Parent = $env:ProgramData,
+        [string]$Prefix = 'CiEnvironmentInstaller'
+    )
+    $path = Join-Path $Parent ("{0}-{1}" -f $Prefix, ([guid]::NewGuid().ToString('N')))
+    $security = New-ProtectedInstallerSecurity -Directory $true
+    try {
+        if ($PSVersionTable.PSEdition -eq 'Core') {
+            [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($path), $security) | Out-Null
+        } else {
+            [IO.Directory]::CreateDirectory($path, $security) | Out-Null
+        }
+        Set-ProtectedInstallerAcl -Path $path
+        return $path
+    } catch {
+        Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
+        throw
+    }
+}
+
+function New-ProtectedInstallerFile {
+    param(
+        [Parameter(Mandatory)][string]$Directory,
+        [Parameter(Mandatory)][string]$Name
+    )
+    $safeName = [IO.Path]::GetFileName($Name)
+    if ([string]::IsNullOrWhiteSpace($safeName) -or $safeName -ne $Name) {
+        throw "Unsafe installer file name: '$Name'"
+    }
+    $path = Join-Path $Directory $safeName
+    $security = New-ProtectedInstallerSecurity -Directory $false
+    if ($PSVersionTable.PSEdition -eq 'Core') {
+        $stream = [IO.FileSystemAclExtensions]::Create(
+            [IO.FileInfo]::new($path),
+            [IO.FileMode]::CreateNew,
+            [Security.AccessControl.FileSystemRights]::FullControl,
+            [IO.FileShare]::None,
+            4096,
+            [IO.FileOptions]::SequentialScan,
+            $security
+        )
+    } else {
+        $stream = New-Object IO.FileStream(
+            $path,
+            [IO.FileMode]::CreateNew,
+            [Security.AccessControl.FileSystemRights]::FullControl,
+            [IO.FileShare]::None,
+            4096,
+            [IO.FileOptions]::SequentialScan,
+            $security
+        )
+    }
+    $stream.Dispose()
+    Set-ProtectedInstallerAcl -Path $path
+    return $path
+}
+
+function Invoke-VerifiedHttpsDownload {
+    param(
+        [Parameter(Mandatory)][string]$Uri,
+        [Parameter(Mandatory)][string]$Destination,
+        [Parameter(Mandatory)][string[]]$AllowedHosts,
+        [int]$MaxRedirects = 5
+    )
+
+    $current = [uri]$Uri
+    for ($hop = 0; $hop -le $MaxRedirects; $hop++) {
+        if (-not $current.IsAbsoluteUri -or $current.Scheme -ine 'https') {
+            throw "Download URI is not HTTPS: $current"
+        }
+        if ($AllowedHosts -notcontains $current.Host) {
+            throw "Download host '$($current.Host)' is not allowed."
+        }
+
+        $request = [Net.HttpWebRequest]::Create($current)
+        $request.AllowAutoRedirect = $false
+        $request.Method = 'GET'
+        $request.UserAgent = 'Ci.Environment'
+        $request.Timeout = 30000
+        $request.ReadWriteTimeout = 30000
+        $response = $null
+        try {
+            try {
+                $response = [Net.HttpWebResponse]$request.GetResponse()
+            } catch [Net.WebException] {
+                if ($_.Exception.Response -is [Net.HttpWebResponse]) {
+                    $response = [Net.HttpWebResponse]$_.Exception.Response
+                } else {
+                    throw
+                }
+            }
+
+            $status = [int]$response.StatusCode
+            if ($status -in @(301, 302, 303, 307, 308)) {
+                $location = $response.Headers['Location']
+                if ([string]::IsNullOrWhiteSpace($location)) {
+                    throw "Redirect from '$current' did not include Location."
+                }
+                $current = New-Object Uri -ArgumentList @($current, $location)
+                continue
+            }
+            if ($status -ne 200) {
+                throw "Download returned HTTP $status from '$current'."
+            }
+
+            $inputStream = $response.GetResponseStream()
+            $outputStream = $null
+            try {
+                $outputStream = [IO.File]::Open(
+                    $Destination,
+                    [IO.FileMode]::Create,
+                    [IO.FileAccess]::Write,
+                    [IO.FileShare]::None
+                )
+                $buffer = New-Object byte[] 81920
+                while (($count = $inputStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                    $outputStream.Write($buffer, 0, $count)
+                }
+                $outputStream.Flush($true)
+            } finally {
+                if ($inputStream) { $inputStream.Dispose() }
+                if ($outputStream) { $outputStream.Dispose() }
+            }
+            Set-ProtectedInstallerAcl -Path $Destination
+            return $current
+        } finally {
+            if ($response) { $response.Dispose() }
+        }
+    }
+    throw "Download exceeded $MaxRedirects redirects: $Uri"
+}
+
+function Install-PowerShell7Arm64Msi {
+    param(
+        [Parameter(Mandatory)][string]$PwshPath
+    )
+    $directory = $null
+    try {
+        $ProgressPreference = 'SilentlyContinue'
+        try {
+            [Net.ServicePointManager]::SecurityProtocol =
+                [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        } catch { }
+
+        $headers = @{ 'User-Agent' = 'Ci.Environment' }
+        $metadata = Invoke-RestMethod -UseBasicParsing -Uri `
+            'https://raw.githubusercontent.com/PowerShell/PowerShell/master/tools/metadata.json' `
+            -Headers $headers -ErrorAction Stop
+        $releaseTag = @($metadata.LTSReleaseTag | Where-Object {
+                -not [string]::IsNullOrWhiteSpace([string]$_)
+            }) | Select-Object -First 1
+        if ([string]::IsNullOrWhiteSpace([string]$releaseTag) -or
+            [string]$releaseTag -notmatch '^v7\.6(?:\.\d+)?$') {
+            throw "PowerShell LTS release metadata did not return a supported 7.6 tag: '$releaseTag'."
+        }
+        $releaseVersion = ([string]$releaseTag).TrimStart('v')
+        $release = Invoke-RestMethod -UseBasicParsing -Uri `
+            "https://api.github.com/repos/PowerShell/PowerShell/releases/tags/$releaseTag" `
+            -Headers $headers -ErrorAction Stop
+        $assetName = "PowerShell-$releaseVersion-win-arm64.msi"
+        $asset = @($release.assets | Where-Object { $_.name -ceq $assetName })
+        if ($asset.Count -ne 1) {
+            throw "PowerShell release '$releaseTag' did not contain exactly one '$assetName' asset."
+        }
+        if ([string]$asset[0].digest -notmatch '^sha256:([A-Fa-f0-9]{64})$') {
+            throw "PowerShell release asset '$assetName' did not publish a SHA-256 digest."
+        }
+        $expectedHash = $Matches[1].ToUpperInvariant()
+        $assetUri = [uri]$asset[0].browser_download_url
+        if (-not $assetUri.IsAbsoluteUri -or $assetUri.Scheme -ine 'https' -or
+            $assetUri.Host -ine 'github.com') {
+            throw "PowerShell release returned an unexpected download URL: $($asset[0].browser_download_url)"
+        }
+
+        $existingArchitecture = $null
+        if (Test-Path -LiteralPath $PwshPath -PathType Leaf) {
+            $existingArchitecture = Get-PeFileArchitecture -Path $PwshPath
+        }
+        $registrations = @(Get-PowerShell7MsiProducts)
+        $x64Products = @($registrations | Where-Object { $_.Architecture -eq 'X64' })
+        $arm64Products = @($registrations | Where-Object { $_.Architecture -eq 'ARM64' })
+        if ($existingArchitecture -eq 'X64' -and $x64Products.Count -eq 0) {
+            throw "An X64 PowerShell 7 executable exists at '$PwshPath', but no matching Microsoft MSI registration was found; mixed-architecture migration requires manual remediation."
+        }
+        if ($existingArchitecture -eq 'X64') {
+            $currentProcessPath = (Get-Process -Id $PID -ErrorAction Stop).Path
+            if ($currentProcessPath -and
+                [IO.Path]::GetFullPath($currentProcessPath) -ieq
+                    [IO.Path]::GetFullPath($PwshPath)) {
+                throw "Step 0 is currently running from the X64 PowerShell that must be replaced. Exit it and rerun Step 0 from Windows PowerShell 5.1."
+            }
+        }
+
+        $directory = New-ProtectedInstallerDirectory -Prefix 'CiEnvironmentPowerShell7Arm64'
+        $installer = New-ProtectedInstallerFile -Directory $directory -Name $assetName
+        [void](Invoke-VerifiedHttpsDownload `
+            -Uri $assetUri.AbsoluteUri `
+            -Destination $installer `
+            -AllowedHosts @('github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com'))
+        $actualHash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256 -ErrorAction Stop).Hash
+        if ($actualHash -ne $expectedHash) {
+            throw "PowerShell ARM64 MSI SHA-256 mismatch (expected $expectedHash, got $actualHash)."
+        }
+        $signature = Get-AuthenticodeSignature -LiteralPath $installer -ErrorAction Stop
+        if ($signature.Status -ne 'Valid' -or
+            $signature.SignerCertificate.Subject -notmatch 'Microsoft Corporation') {
+            throw "PowerShell ARM64 MSI signature verification failed: $($signature.Status), $($signature.SignerCertificate.Subject)"
+        }
+
+        $pendingRebootExitCode = $null
+        $msiexec = Get-NativeSystemExecutable -Name 'msiexec.exe'
+        foreach ($product in $x64Products) {
+            Show-Info -Message "Removing the verified X64 PowerShell MSI '$($product.ProductCode)' before installing ARM64..." -Emoji "🔄"
+            $uninstall = Start-Process -FilePath $msiexec `
+                -ArgumentList @('/x', $product.ProductCode, '/qn', '/norestart') `
+                -Wait -PassThru -ErrorAction Stop
+            if ($uninstall.ExitCode -in @(1641, 3010)) {
+                $pendingRebootExitCode = [int]$uninstall.ExitCode
+            } elseif ($uninstall.ExitCode -ne 0) {
+                throw "X64 PowerShell MSI removal failed for '$($product.ProductCode)' with exit code $($uninstall.ExitCode)."
+            }
+        }
+
+        Show-Info -Message "Installing PowerShell $releaseVersion ARM64 MSI..." -Emoji "⬇"
+        $installerArguments = @('/i', "`"$installer`"")
+        if ($x64Products.Count -gt 0 -and $arm64Products.Count -gt 0) {
+            $installerArguments += @('REINSTALL=ALL', 'REINSTALLMODE=amus')
+        }
+        $installerArguments += @('/qn', '/norestart')
+        $process = Start-Process -FilePath $msiexec `
+            -ArgumentList $installerArguments `
+            -Wait -PassThru -ErrorAction Stop
+        if ($process.ExitCode -in @(1641, 3010)) {
+            return [int]$process.ExitCode
+        }
+        if ($process.ExitCode -ne 0) {
+            return [int]$process.ExitCode
+        }
+        return $(if ($null -ne $pendingRebootExitCode) {
+                $pendingRebootExitCode
+            } else {
+                0
+            })
+    } finally {
+        if ($directory) {
+            Remove-Item -LiteralPath $directory -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 function Install-VerifiedWindowsCapability {
     param(
         [Parameter(Mandatory)][string]$Name,
@@ -184,12 +619,23 @@ If (-NOT ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdent
     exit 1
 } else { Show-Success -Message "Administrator rights confirmed." }
 
-# Install PowerShell 7 using the official Microsoft script
+# Install PowerShell 7. ARM64 uses a verified MSI path because the upstream bootstrap script
+# relies on the English Get-ComputerInfo architecture label and does not handle ARM64 fallback.
 Show-Section -Message "Install PowerShell 7" -Emoji "⬇" -Color "Green"
-# Reference: https://github.com/PowerShell/PowerShell/blob/master/tools/install-powershell.ps1-README.md
+$hostArchitecture = Get-HostCpuArchitecture
+$nativeProgramFiles = Get-NativeProgramFilesPath
+$pwshPath = Join-Path $nativeProgramFiles 'PowerShell\7\pwsh.exe'
+Show-Info -Message "Host CPU architecture: $hostArchitecture; native Program Files: $nativeProgramFiles" -Emoji "🧭"
+$powerShellExitCode = 0
 try {
-    $powerShellInstallScript = Invoke-RestMethod https://aka.ms/install-powershell.ps1 -ErrorAction Stop
-    & ([scriptblock]::Create([string]$powerShellInstallScript)) -UseMSI -Quiet
+    if ($hostArchitecture -eq 'ARM64') {
+        $powerShellExitCode = Install-PowerShell7Arm64Msi -PwshPath $pwshPath
+    } else {
+        # Reference: https://github.com/PowerShell/PowerShell/blob/master/tools/install-powershell.ps1-README.md
+        $powerShellInstallScript = Invoke-RestMethod -UseBasicParsing `
+            -Uri 'https://aka.ms/install-powershell.ps1' -ErrorAction Stop
+        & ([scriptblock]::Create([string]$powerShellInstallScript)) -UseMSI -Quiet
+    }
 } catch {
     Show-Error -Message "PowerShell 7 bootstrap failed: $($_.Exception.Message)"
     exit 1
@@ -197,9 +643,20 @@ try {
 # Verify pwsh actually landed. -UseMSI is deliberate: winget defaults to MSIX from PS 7.6+,
 # and MSIX-installed PowerShell cannot Set-ExecutionPolicy -Scope LocalMachine, which the
 # numbered scripts rely on. Note: PowerShell 7.7+ ships no MSI, so revisit when upgrading past 7.6.
-$pwshPath = Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'
-if (Test-Path $pwshPath) {
-    Show-Success -Message "PowerShell 7 installed ($pwshPath)."
+if ($powerShellExitCode -in @(1641, 3010)) {
+    Add-StepWarning -Item 'PowerShell7' -Status 'reboot_required' -Message "PowerShell 7 MSI requested a reboot (exit $powerShellExitCode); verification continues after the Step 0 reboot."
+    # Windows Installer may defer replacement of an in-use pwsh.exe until restart.
+    # The reboot must occur before the ARM64 PE gate in Install-All.ps1 is evaluated.
+} elseif ($powerShellExitCode -ne 0) {
+    Show-Error -Message "PowerShell 7 ARM64 MSI failed with exit code $powerShellExitCode."
+    exit 1
+} elseif (Test-Path -LiteralPath $pwshPath -PathType Leaf) {
+    $pwshArchitecture = Get-PeFileArchitecture -Path $pwshPath
+    if ($hostArchitecture -eq 'ARM64' -and $pwshArchitecture -ne 'ARM64') {
+        Show-Error -Message "PowerShell 7 at '$pwshPath' is '$pwshArchitecture', not ARM64; stopping before the PowerShell 7-only steps."
+        exit 1
+    }
+    Show-Success -Message "PowerShell 7 installed ($pwshPath, $pwshArchitecture)."
 } else {
     Show-Error -Message "PowerShell 7 installer ran but pwsh.exe was not found at $pwshPath; stopping before the PowerShell 7-only steps."
     exit 1

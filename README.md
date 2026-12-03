@@ -13,6 +13,7 @@ Automated Windows development environment setup scripts using PowerShell, [WinGe
 - AI-powered development tools (Claude, GitHub Copilot)
 - Multiple .NET SDK versions (.NET Core 2.1 through .NET 10)
 - Performance-aware install: powerful workstations (`MONEY-PC`, `MONEY-SLS2`) get the full toolset, while thin-and-light laptops (the default, matched by computer name) skip heavy software (Visual Studio Enterprise + extensions, WSLc DB containers, Hyper-V, Power BI, SSMS, older .NET SDKs). WSL2, Ubuntu, and Windows Sandbox stay enabled on every host (Windows Sandbox requires a supported Windows edition and BIOS virtualization).
+- Windows on Arm detection with native ARM64 package/install preference; packages without an ARM64 build remain on Windows x64 emulation.
 
 ## What's Included
 
@@ -86,6 +87,8 @@ Open **PowerShell as Administrator** and run the following commands in order:
 
 Install PowerShell 7 and essential configurations. **This step must be executed first.**
 
+On ARM64 hosts, Step 0 resolves the native `Program Files` directory and installs the PowerShell 7.6 LTS ARM64 MSI directly after HTTPS redirect-host, SHA-256, and Microsoft Authenticode verification. `Install-All.ps1` refuses to launch later steps with an x64/x86 `pwsh.exe`; reboot-required MSI exits are handed back to the orchestrator.
+
 [Open `00.PreConfig.ps1`](./Environment/ENVIRONMENT-MONEY-INSTALL/00.PreConfig.ps1)
 
 ```powershell
@@ -106,7 +109,7 @@ iex (Invoke-RestMethod 'https://raw.githubusercontent.com/lettucebo/Ci.Environme
 
 Detect whether an NVIDIA GPU is present and install the latest NVIDIA Studio Driver (DCH) on `MONEY-PC` or the latest Game Ready Driver (GRD, DCH) on other hosts. On `MONEY-PC`, the script also disables Windows Fast Startup while keeping Hibernate available. The driver step auto-skips on machines without an NVIDIA GPU and never reboots automatically.
 
-The script ensures Chocolatey is installed (bootstraps it if missing) and installs the **Wacom Tablet driver** via Chocolatey on every host. It then drives the official Logi Options+ installer through the upstream [`Qetesh/logi-options-plus-mini`](https://github.com/Qetesh/logi-options-plus-mini) PowerShell wrapper (silent install; Quiet, SSO, Update, DFU and Backlight enabled; analytics / Flow / LogiVoice / AI Prompt Builder / Device Recommendation / Smart Actions / Actions Ring left off). On the `MONEY-PC` workstation it additionally installs **NZXT CAM** via Chocolatey to manage NZXT hardware (coolers / RGB controllers) and installs or upgrades the latest official **DisplayLink USB Graphics Driver** through WinGet; both steps are skipped on any other host.
+The script ensures Chocolatey is installed (bootstraps it if missing) and installs the **Wacom Tablet driver** via its official universal installer on every host. It then drives the official Logi Options+ installer through the upstream [`Qetesh/logi-options-plus-mini`](https://github.com/Qetesh/logi-options-plus-mini) PowerShell wrapper (silent install; Quiet, SSO, Update, DFU and Backlight enabled; analytics / Flow / LogiVoice / AI Prompt Builder / Device Recommendation / Smart Actions / Actions Ring left off). For a local Epson L3550 queue that is still using the generic class driver, architecture detection selects the matching native x64 or ARM64 INF; unsupported architectures are skipped. On the `MONEY-PC` workstation it additionally installs **NZXT CAM** via Chocolatey to manage NZXT hardware (coolers / RGB controllers) and installs or upgrades the latest official **DisplayLink USB Graphics Driver** through WinGet; both steps are skipped on any other host.
 
 [Open `02.Driver.ps1`](./Environment/ENVIRONMENT-MONEY-INSTALL/02.Driver.ps1)
 
@@ -118,6 +121,8 @@ iex (Invoke-RestMethod 'https://raw.githubusercontent.com/lettucebo/Ci.Environme
 
 Install core development tools and applications, including Go, Azure PowerShell (`Az`), herdr, and the herdr-auto-title plugin. Healthy existing Azure PowerShell installs are reused; new `Az` installs are placed in `AllUsers` from the managed `azure-powershell` repository, verified after installation, and reported as a warning without stopping the remaining Step 3 work if setup fails. Step 3 installs Microsoft Intelligent Terminal, sets PowerShell 7 as its default profile, applies the configured Nerd Font to the terminal defaults, and sets it as the Windows default terminal application. It then removes Microsoft Windows Terminal (including its provisioned package) when it is not running, after backing up its existing `settings.json` without overwriting an earlier backup. If Windows Terminal is still open or the removal prechecks cannot be verified safely, Step 3 keeps it installed and reports a `manual_action_required` warning instead of interrupting the session. Use `wtai.exe` or the Start menu entry to open Intelligent Terminal directly. Update WSL and verify Microsoft `wslc` 3.0.5+; Docker Desktop is no longer installed. The existing gsudo installation must be 2.6.1+ for elevated container setup and cleanup.
 
+On ARM64, Step 3 keeps WinGet's native ARM64 selection for packages that publish one, then handles the exceptions explicitly: Git moves from Chocolatey `git.install` to WinGet `Git.Git` (a trusted, provenance-verified existing x64 Git install is replaced with `--architecture arm64 --force`; an old Chocolatey package record is not automatically uninstalled), ShareX uses the native Microsoft Store package, and Terraform is downloaded from HashiCorp's official ARM64 ZIP after checksum/PE/PATH verification. NVM for Windows is intentionally deferred to Step 4 so its per-user installer runs at Medium integrity rather than from elevated Step 3. New SayIt installs prefer an ARM64 MSI when available and otherwise use the x64 MSI under Prism. Packages with no official Windows ARM64 build—such as Azure CLI, Gpg4win, AutoHotkey, NSSM, Bing Wallpaper, LittleBigMouse, and herdr—remain supported through x64 emulation instead of switching to unofficial forks.
+
 [Open `03.Setup01.ps1`](./Environment/ENVIRONMENT-MONEY-INSTALL/03.Setup01.ps1)
 
 ```powershell
@@ -127,6 +132,8 @@ iex (Invoke-RestMethod 'https://raw.githubusercontent.com/lettucebo/Ci.Environme
 ### Step 4: Additional Tools
 
 Install additional development tools and configurations. Run Step 3 first so the global Git signing key and GPG program are configured. At the next desktop sign-in, a per-user scheduled task waits 30 seconds and uses that signing key to open Gpg4win Pinentry when the key is locked. The passphrase remains in `gpg-agent` for at most seven days, with external password caching disabled; the task is registered but never run during installation. Inspect failures with `Get-ScheduledTaskInfo -TaskName StartGpgAgentAtLogon`: `0` means the key was unlocked or already cached, `20` means Git/GPG policy validation failed, and `21` means signing or Pinentry was cancelled or failed. On `MONEY-PC` and `MONEY-SLS2`, Step 4 also creates SQL Server 2025 (`mssql2025`), Redis (`redis`) and PostgreSQL (`postgres`) with native wslc.
+
+Step 4 installs `AuthorSoftware.NVMWindows` and performs all NVM/Node mutations through the existing same-user, Medium-integrity gsudo bridge rather than from the elevated setup process. Untrusted/ambiguous NVM v1 roots are not automatically migrated. On ARM64 it resolves and installs the exact LTS and Current versions, rebuilds an x64 version with `--force` (global npm packages stored inside that old version directory are replaced), and verifies the PATH-resolved NVM v2 shim or `.nodejs` junction reports the exact active `process.version` with `process.arch === "arm64"`. If Current installation fails, a verified LTS remains usable and the failure is reported.
 
 [Open `04.Setup02.ps1`](./Environment/ENVIRONMENT-MONEY-INSTALL/04.Setup02.ps1)
 

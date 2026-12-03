@@ -405,6 +405,61 @@ function Test-ChocoVersionCompletesBeforeList {
     Assert ($script:ChocoListCalls -eq 1) 'Chocolatey list must run once'
 }
 
+function Test-ArchitectureForceAndTimeoutAreForwarded {
+    Reset-TestState
+    $script:WingetPresenceCalls = 0
+    $script:TimedWingetArgs = @()
+    $script:TimedWingetMilliseconds = 0
+    function Wait-WingetReady { 'C:\fixture\winget.exe' }
+    function Test-WingetPackagePresent {
+        $script:WingetPresenceCalls++
+        return $true
+    }
+    function Wait-WingetPackagePresent { return $true }
+    function Invoke-ProcessWithTimeout {
+        param($FilePath, [string[]]$ArgumentList, [int]$TimeoutMilliseconds)
+        $script:TimedWingetArgs = @($ArgumentList)
+        $script:TimedWingetMilliseconds = $TimeoutMilliseconds
+        [pscustomobject]@{ Output = @('fixture completed'); ExitCode = 0 }
+    }
+
+    Install-WingetPackage -Id 'Fixture.Arm64' -Architecture 'arm64' -Force `
+        -TimeoutSeconds 120
+
+    Assert ($script:WingetPresenceCalls -eq 0) 'force must skip the initial package-presence gate'
+    Assert ($script:TimedWingetArgs -contains '--architecture') 'architecture switch must be forwarded'
+    Assert ($script:TimedWingetArgs[[array]::IndexOf($script:TimedWingetArgs, '--architecture') + 1] -eq 'arm64') 'arm64 must be the architecture value'
+    Assert ($script:TimedWingetArgs -contains '--force') 'force switch must be forwarded'
+    Assert ($script:TimedWingetMilliseconds -eq 120000) 'timeout seconds must be converted to milliseconds'
+    Assert ($script:StepWarnings.Count -eq 0) 'verified forced install must not warn'
+    Assert ($global:WingetFailures.Count -eq 0) 'verified forced install must not fail'
+}
+
+function Test-TimedOutWinGetIsNotBlindlyRetried {
+    Reset-TestState
+    $script:TimedWingetCalls = 0
+    $script:WingetPresenceCalls = 0
+    function Wait-WingetReady { 'C:\fixture\winget.exe' }
+    function Test-WingetPackagePresent {
+        $script:WingetPresenceCalls++
+        return $true
+    }
+    function Invoke-ProcessWithTimeout {
+        param($FilePath, [string[]]$ArgumentList, [int]$TimeoutMilliseconds)
+        $script:TimedWingetCalls++
+        throw "Process timed out after $TimeoutMilliseconds milliseconds: $FilePath"
+    }
+
+    Install-WingetPackage -Id 'Fixture.Timeout' -Architecture 'arm64' -Force `
+        -TimeoutSeconds 3
+
+    Assert ($script:TimedWingetCalls -eq 1) 'timed-out WinGet mutation must not be retried'
+    Assert ($script:WingetPresenceCalls -eq 0) 'timeout must be classified before any potentially-successful presence probe'
+    Assert ($script:StepWarnings[-1].status -eq 'manual_action_required') 'timeout state must require manual reconciliation'
+    Assert ($script:StepWarnings[-1].message -match 'state may be unknown') 'timeout diagnostic must state the unknown backend state'
+    Assert ($global:WingetFailures -contains 'Fixture.Timeout') 'timed-out package must be aggregated'
+}
+
 $tests = @(
     [pscustomobject]@{ Name = 'stale WinGet exit code'; Action = ${function:Test-StaleExitCodeDoesNotPoisonReadiness} },
     [pscustomobject]@{ Name = 'real WinGet readiness exit code'; Action = ${function:Test-ReadinessReportsRealNonZeroExitCode} },
@@ -412,7 +467,9 @@ $tests = @(
     [pscustomobject]@{ Name = 'outer LASTEXITCODE shadowing'; Action = ${function:Test-OuterExitCodeShadowDoesNotBreakInstall} },
     [pscustomobject]@{ Name = 'install failure and retry diagnostics'; Action = ${function:Test-InstallFailureAndRetryStateAreReportedAccurately} },
     [pscustomobject]@{ Name = 'custom verification deadline'; Action = ${function:Test-CustomVerificationHonorsDeadline} },
-    [pscustomobject]@{ Name = 'Chocolatey version command completion'; Action = ${function:Test-ChocoVersionCompletesBeforeList} }
+    [pscustomobject]@{ Name = 'Chocolatey version command completion'; Action = ${function:Test-ChocoVersionCompletesBeforeList} },
+    [pscustomobject]@{ Name = 'architecture force and timeout forwarding'; Action = ${function:Test-ArchitectureForceAndTimeoutAreForwarded} },
+    [pscustomobject]@{ Name = 'timed-out WinGet mutation reconciliation'; Action = ${function:Test-TimedOutWinGetIsNotBlindlyRetried} }
 )
 
 $failed = 0
