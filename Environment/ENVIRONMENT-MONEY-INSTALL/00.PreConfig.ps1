@@ -184,18 +184,6 @@ If (-NOT ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdent
     exit 1
 } else { Show-Success -Message "Administrator rights confirmed." }
 
-# Install Nuget Provider before installing PowerShell 7 to prevent prompts
-Show-Section -Message "Install Nuget Provider" -Emoji "📦" -Color "Green"
-try {
-    Install-PackageProvider -Name NuGet -Force -ErrorAction Stop | Out-Null
-    if (-not (Get-PackageProvider -Name NuGet -ListAvailable -ErrorAction Stop)) {
-        throw 'NuGet provider verification returned no installed provider.'
-    }
-    Show-Success -Message "Nuget Provider installed."
-} catch {
-    Add-StepWarning -Item 'NuGet.Provider' -Message "Failed to install or verify the NuGet provider: $($_.Exception.Message)"
-}
-
 # Install PowerShell 7 using the official Microsoft script
 Show-Section -Message "Install PowerShell 7" -Emoji "⬇" -Color "Green"
 # Reference: https://github.com/PowerShell/PowerShell/blob/master/tools/install-powershell.ps1-README.md
