@@ -3403,12 +3403,119 @@ Invoke-Expression (&starship init powershell)
 '@
     Update-CiProfileFile -Path $Path -ManagedContent $content
 }
+
+function Set-OneDrivePinnedPowerShellModules {
+    param(
+        [string]$ModulesPath,
+        [string[]]$OneDriveRoots,
+        [scriptblock]$PinRunner,
+        [scriptblock]$GetAttributes
+    )
+
+    try {
+        if ([string]::IsNullOrWhiteSpace($ModulesPath)) {
+            $ModulesPath = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'PowerShell\Modules'
+        }
+        if (-not (Test-Path -LiteralPath $ModulesPath -PathType Container)) { return }
+
+        if ($null -eq $OneDriveRoots) {
+            $OneDriveRoots = @($env:OneDriveCommercial, $env:OneDrive, $env:OneDriveConsumer)
+        }
+        $modulesFullPath = [IO.Path]::GetFullPath($ModulesPath).TrimEnd('\')
+        $oneDriveRoot = $null
+        foreach ($root in $OneDriveRoots) {
+            if ([string]::IsNullOrWhiteSpace($root)) { continue }
+            $rootFullPath = [IO.Path]::GetFullPath($root).TrimEnd('\')
+            if ($modulesFullPath.StartsWith($rootFullPath + '\', [StringComparison]::OrdinalIgnoreCase)) {
+                $oneDriveRoot = $rootFullPath
+                break
+            }
+        }
+        if (-not $oneDriveRoot) { return }
+
+        $pathToCheck = $modulesFullPath
+        while ($pathToCheck) {
+            if ((Get-Item -LiteralPath $pathToCheck -Force).LinkType) {
+                Add-StepWarning -Item 'PowerShellWinGetModules' `
+                    -Message "Skipped OneDrive PowerShell module pinning because '$pathToCheck' is a link."
+                return
+            }
+            if ($pathToCheck -eq $oneDriveRoot) { break }
+            $pathToCheck = [IO.Path]::GetDirectoryName($pathToCheck)
+        }
+
+        $attribPath = Join-Path ([Environment]::SystemDirectory) 'attrib.exe'
+        if (-not (Test-Path -LiteralPath $attribPath -PathType Leaf)) {
+            Add-StepWarning -Item 'PowerShellWinGetModules' -Message "Could not find '$attribPath'."
+            return
+        }
+        if ($null -eq $PinRunner) {
+            $PinRunner = {
+                param([string]$Executable, [string[]]$ArgumentList)
+                Invoke-NativeCommandWithExitCode -Command { & $Executable @ArgumentList 2>&1 }
+            }
+        }
+        if ($null -eq $GetAttributes) {
+            $GetAttributes = { param([string]$Path) [int](Get-Item -LiteralPath $Path -Force).Attributes }
+        }
+
+        $pinnedCount = 0
+        foreach ($moduleDirectory in (Get-ChildItem -LiteralPath $modulesFullPath -Directory -Force |
+                Where-Object { $_.Name -like 'Microsoft.WinGet.*' })) {
+            $items = @((Get-Item -LiteralPath $moduleDirectory.FullName -Force)) +
+                @(Get-ChildItem -LiteralPath $moduleDirectory.FullName -Recurse -Force)
+            $link = $items | Where-Object LinkType | Select-Object -First 1
+            if ($link) {
+                Add-StepWarning -Item 'PowerShellWinGetModules' `
+                    -Message "Skipped '$($moduleDirectory.FullName)' because '$($link.FullName)' is a $($link.LinkType)."
+                continue
+            }
+
+            $argumentSets = [Collections.Generic.List[string[]]]::new()
+            $argumentSets.Add([string[]]@('+P', '-U', $moduleDirectory.FullName))
+            if ($items.Count -gt 1) {
+                $argumentSets.Add([string[]]@('+P', '-U', ($moduleDirectory.FullName + '\*'), '/S', '/D'))
+            }
+            $failed = $false
+            $output = @()
+            foreach ($argumentList in $argumentSets) {
+                $result = & $PinRunner -Executable $attribPath -ArgumentList $argumentList
+                $output += @($result.Output)
+                if ($result.ExitCode -ne 0) {
+                    $outputText = ($output -join ' ').Trim()
+                    Add-StepWarning -Item 'PowerShellWinGetModules' `
+                        -Message "attrib exited $($result.ExitCode) while pinning '$($moduleDirectory.FullName)'$(if ($outputText) { ": $outputText" })."
+                    $failed = $true
+                    break
+                }
+            }
+
+            $outputText = ($output -join ' ').Trim()
+            foreach ($item in $items) {
+                if (((& $GetAttributes -Path $item.FullName) -band 0x180000) -ne 0x80000) {
+                    Add-StepWarning -Item 'PowerShellWinGetModules' `
+                        -Message "PowerShell module item is not pinned: '$($item.FullName)'$(if ($outputText) { "; attrib output: $outputText" })."
+                    $failed = $true
+                }
+            }
+            if (-not $failed) { $pinnedCount++ }
+        }
+        if ($pinnedCount -gt 0) {
+            Show-Success -Message "Pinned $pinnedCount OneDrive Microsoft.WinGet.* PowerShell module folder(s)."
+        }
+    } catch {
+        Add-StepWarning -Item 'PowerShellWinGetModules' `
+            -Message "OneDrive WinGet module pinning failed: $($_.Exception.Message)"
+    }
+}
+
 try {
     Update-CiPowerShellProfile
     Show-Success -Message "PowerShell profile configured."
 } catch {
     Show-Warning -Message "PowerShell profile was not configured; manual action required: $($_.Exception.Message)"
 }
+Set-OneDrivePinnedPowerShellModules
 
 function Invoke-WslcProcess {
     param([string]$Executable, [string[]]$ArgumentList, [int]$TimeoutSeconds = 30)
