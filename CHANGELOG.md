@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `README.md` / `README.zh-TW.md` — document the Windows Herdr probe output, Moshi Hook POC behavior, pairing flow, privacy notice, and removal commands. (#71)
 
 ### Fixed
+- `06.REMOTE.ps1` — retry Moshi Hook staging-directory moves on transient Windows file locks without deleting unverified release data; capture UTF-8 bootstrap installer diagnostics while keeping pairing/E2EE child output exit-code-only.
 - `00.PreConfig.ps1` / `01.WinUpdate.ps1` — remove redundant `Install-PackageProvider -Name NuGet` calls that fail under PowerShell 7 even though NuGet is already bundled with the current PackageManagement module.
 - `03.Setup01.ps1` — install Azure Functions Core Tools, Terraform, and NSSM in WinGet machine scope on elevated ARM64 hosts; select Claude's synchronous native MSIX installer; and suppress same-package retries while asynchronous installs, initiated reboots, in-progress installs, or stale uninstall registrations remain unresolved. (#87)
 - `03.Setup01.ps1` — make Quick Access cleanup a safe, verified no-op when default folders are not pinned, match current Known Folder paths instead of display names, create the missing Explorer policy key for `HideSCAMeetNow`, and suppress raw Microsoft Update registration output. (#83)

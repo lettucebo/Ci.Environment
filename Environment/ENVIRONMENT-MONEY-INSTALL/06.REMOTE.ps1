@@ -179,7 +179,8 @@ function Test-MoshiHookE2eeEnabled {
 function Invoke-MoshiHookProcess {
     param(
         [Parameter(Mandatory)][string]$Executable,
-        [Parameter(Mandatory)][string[]]$ArgumentList
+        [Parameter(Mandatory)][string[]]$ArgumentList,
+        [switch]$IncludeErrorOutput
     )
     $process = [Diagnostics.Process]::new()
     try {
@@ -187,13 +188,53 @@ function Invoke-MoshiHookProcess {
         $process.StartInfo.FileName = $Executable
         $process.StartInfo.UseShellExecute = $false
         $process.StartInfo.CreateNoWindow = $true
+        $process.StartInfo.RedirectStandardInput = $true
+        $process.StartInfo.RedirectStandardOutput = $true
+        $process.StartInfo.RedirectStandardError = $true
+        $process.StartInfo.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
+        $process.StartInfo.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
+        if ($IncludeErrorOutput) {
+            [void]$process.StartInfo.Environment.Remove('MOSHI_PAIRING_TOKEN')
+        }
         foreach ($argument in $ArgumentList) {
             $process.StartInfo.ArgumentList.Add([string]$argument)
         }
         if (-not $process.Start()) { throw "Could not start process '$Executable'." }
+        $process.StandardInput.Close()
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
         $process.WaitForExit()
-        if ($process.ExitCode -ne 0) {
-            throw "Process '$Executable' failed with exit code $($process.ExitCode)."
+        $streamsDrained = $false
+        try {
+            $streamsDrained = [Threading.Tasks.Task]::WaitAll(
+                [Threading.Tasks.Task[]]@($stdout, $stderr), 5000
+            )
+        } catch {
+            $streamsDrained = $false
+        }
+        $exitCode = $process.ExitCode
+        if ($exitCode -ne 0) {
+            $message = "Process '$Executable' failed with exit code $exitCode."
+            $detail = if (
+                $IncludeErrorOutput -and $streamsDrained -and
+                $stderr.Status -eq [Threading.Tasks.TaskStatus]::RanToCompletion -and
+                $stdout.Status -eq [Threading.Tasks.TaskStatus]::RanToCompletion
+            ) {
+                if (-not [string]::IsNullOrWhiteSpace($stderr.Result)) {
+                    $stderr.Result
+                } else {
+                    $stdout.Result
+                }
+            } else {
+                $null
+            }
+            if (-not [string]::IsNullOrWhiteSpace($detail)) {
+                $detail = $detail -replace '\x1B\[[0-?]*[ -/]*[@-~]', ''
+                $detail = ($detail -replace '\s+', ' ').Trim()
+                if ($detail.Length -gt 500) { $detail = $detail.Substring(0, 497) + '...' }
+                if ($detail) { $message += " $detail" }
+            }
+            throw $message
         }
     } finally {
         $process.Dispose()
@@ -286,18 +327,6 @@ function Test-MoshiHookReadiness {
             -Message "Moshi Hook is installed, but HerdR readiness is not confirmed: $($_.Exception.Message) Start HerdR for local Moshi use. If a HerdR server is already running, save pane work before repairing or restarting it; recheck with 'moshi-hook doctor --json'."
     }
 }
-function Remove-IncompleteMoshiReleases {
-    $releasesRoot = Join-Path $env:USERPROFILE '.moshi\packages\standalone\releases'
-    if (-not (Test-Path -LiteralPath $releasesRoot -PathType Container)) { return }
-
-    foreach ($release in Get-ChildItem -LiteralPath $releasesRoot -Directory -ErrorAction Stop) {
-        if ($release.Name.StartsWith('.staging-', [StringComparison]::OrdinalIgnoreCase)) { continue }
-        $executable = Join-Path $release.FullName 'moshi-hook.exe'
-        if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) {
-            Remove-Item -LiteralPath $release.FullName -Recurse -Force -ErrorAction Stop
-        }
-    }
-}
 function Install-MoshiHook {
     param(
         [AllowNull()][System.Security.SecureString]$PairingToken,
@@ -305,12 +334,155 @@ function Install-MoshiHook {
     )
     $pairingPath = Join-Path (Join-Path $env:ProgramData 'CiEnvironment') 'moshi-pairing.dat'
     try {
-        Remove-IncompleteMoshiReleases
         $pwsh = Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'
-        $installerCommand = '$ErrorActionPreference = "Stop"; & ([scriptblock]::Create((Invoke-RestMethod ''https://getmoshi.app/install.ps1''))) -SkipService'
+        $installerCommand = @'
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$OutputEncoding = [Console]::OutputEncoding
+if (Get-Variable -Name PSStyle -ErrorAction SilentlyContinue) {
+    $PSStyle.OutputRendering = 'PlainText'
+}
+
+function Move-Item {
+    [CmdletBinding(DefaultParameterSetName = 'Path', SupportsShouldProcess = $true)]
+    param(
+        [Parameter(
+            ParameterSetName = 'Path',
+            Mandatory,
+            Position = 0,
+            ValueFromPipeline,
+            ValueFromPipelineByPropertyName
+        )]
+        [string[]]$Path,
+        [Parameter(
+            ParameterSetName = 'LiteralPath',
+            Mandatory,
+            ValueFromPipelineByPropertyName
+        )]
+        [Alias('PSPath', 'LP')]
+        [string[]]$LiteralPath,
+        [Parameter(Mandatory, Position = 1)]
+        [string]$Destination,
+        [switch]$Force,
+        [string]$Filter,
+        [string[]]$Include,
+        [string[]]$Exclude,
+        [pscredential]$Credential,
+        [switch]$PassThru
+    )
+
+    process {
+        $useAtomicMove = (
+            $PSBoundParameters.Count -eq 2 -and
+            $PSBoundParameters.ContainsKey('LiteralPath') -and
+            $PSBoundParameters.ContainsKey('Destination') -and
+            @($LiteralPath).Count -eq 1
+        )
+        if ($useAtomicMove) {
+            $sourceText = [string]@($LiteralPath)[0]
+            $targetText = [string]$Destination
+            if ([IO.Path]::IsPathRooted($sourceText) -and
+                [IO.Path]::IsPathRooted($targetText)) {
+                $source = [IO.Path]::GetFullPath($sourceText)
+                $target = [IO.Path]::GetFullPath($targetText)
+                $sameRoot = [string]::Equals(
+                    [IO.Path]::GetPathRoot($source),
+                    [IO.Path]::GetPathRoot($target),
+                    [StringComparison]::OrdinalIgnoreCase
+                )
+                $useAtomicMove = $sameRoot -and (
+                    [IO.Directory]::Exists($source) -or [IO.File]::Exists($source)
+                )
+            } else {
+                $useAtomicMove = $false
+            }
+        }
+
+        if (-not $useAtomicMove) {
+            Microsoft.PowerShell.Management\Move-Item @PSBoundParameters
+        } else {
+            $sourceParent = [IO.Path]::GetDirectoryName($source.TrimEnd('\'))
+            $targetParent = [IO.Path]::GetDirectoryName($target.TrimEnd('\'))
+            $sourceName = [IO.Path]::GetFileName($source.TrimEnd('\'))
+            $isStagingDirectoryRename = (
+                [IO.Directory]::Exists($source) -and
+                $sourceName.StartsWith('.staging-', [StringComparison]::OrdinalIgnoreCase) -and
+                [string]::Equals(
+                    $sourceParent,
+                    $targetParent,
+                    [StringComparison]::OrdinalIgnoreCase
+                )
+            )
+
+            $targetExists = $true
+            try {
+                $targetAttributes = [IO.File]::GetAttributes($target)
+            } catch [IO.FileNotFoundException] {
+                $targetExists = $false
+            } catch [IO.DirectoryNotFoundException] {
+                $targetExists = $false
+            }
+
+            if ($isStagingDirectoryRename -and $targetExists) {
+                if (($targetAttributes -band [IO.FileAttributes]::Directory) -eq 0) {
+                    throw "Refusing to replace a non-directory Moshi release target: $target"
+                }
+                if (($targetAttributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    throw "Refusing to replace a reparse-point Moshi release target: $target"
+                }
+                if (@([IO.Directory]::GetFileSystemEntries($target)).Count -ne 0) {
+                    throw "Refusing to replace a non-empty Moshi release target: $target"
+                }
+                [IO.Directory]::Delete($target, $false)
+                $targetExists = $false
+            }
+
+            if (-not $isStagingDirectoryRename -and $targetExists) {
+                Microsoft.PowerShell.Management\Move-Item @PSBoundParameters
+            } else {
+                $retryDelays = @(250, 500, 1000, 2000, 3000, 5000, 5000)
+                $retryIndex = 0
+                while ($true) {
+                    try {
+                        if ([IO.Directory]::Exists($source)) {
+                            [IO.Directory]::Move($source, $target)
+                        } else {
+                            [IO.File]::Move($source, $target)
+                        }
+                        break
+                    } catch {
+                        $cause = $_.Exception
+                        while ($cause.InnerException) { $cause = $cause.InnerException }
+                        $targetStillMissing = -not (
+                            [IO.Directory]::Exists($target) -or [IO.File]::Exists($target)
+                        )
+                        $transient = (
+                            $targetStillMissing -and
+                            @(
+                                [int]0x80070005,
+                                [int]0x80070020,
+                                [int]0x80070021
+                            ) -contains [int]$cause.HResult
+                        )
+                        if (-not $transient -or $retryIndex -ge $retryDelays.Count) {
+                            throw
+                        }
+                        $delay = $retryDelays[$retryIndex]
+                        $retryIndex++
+                        Start-Sleep -Milliseconds $delay
+                    }
+                }
+            }
+        }
+    }
+}
+
+& ([scriptblock]::Create((Invoke-RestMethod 'https://getmoshi.app/install.ps1'))) -SkipService
+'@
         $encodedCommand = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($installerCommand))
-        Invoke-MoshiHookProcess -Executable $pwsh -ArgumentList @(
-            '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+        Invoke-MoshiHookProcess -IncludeErrorOutput -Executable $pwsh -ArgumentList @(
+            '-NoLogo', '-NoProfile', '-NonInteractive', '-OutputFormat', 'Text',
+            '-ExecutionPolicy', 'Bypass',
             '-EncodedCommand', $encodedCommand
         )
 

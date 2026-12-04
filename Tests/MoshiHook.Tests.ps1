@@ -68,10 +68,120 @@ function New-FixtureSecureString {
     $secure.MakeReadOnly()
     return $secure
 }
+function Invoke-MoshiInstallerFixture {
+    param(
+        [Parameter(Mandatory)][string]$InstallerCommand,
+        [Parameter(Mandatory)][string]$FixtureSource
+    )
+    $fixtureRoot = Join-Path $env:TEMP ('CiEnvironment Moshi Installer Fixture-' + [guid]::NewGuid().ToString('N'))
+    try {
+        [void][IO.Directory]::CreateDirectory($fixtureRoot)
+        $commandPath = Join-Path $fixtureRoot 'installer-command.ps1'
+        $fixturePath = Join-Path $fixtureRoot 'fixture-install.ps1'
+        $runnerPath = Join-Path $fixtureRoot 'runner.ps1'
+        $resultPath = Join-Path $fixtureRoot 'result.json'
+        $utf8 = [Text.UTF8Encoding]::new($false)
+        [IO.File]::WriteAllText($commandPath, $InstallerCommand, $utf8)
+        [IO.File]::WriteAllText($fixturePath, $FixtureSource, $utf8)
+        [IO.File]::WriteAllText($runnerPath, @'
+param(
+    [string]$CommandPath,
+    [string]$FixturePath,
+    [string]$ResultPath,
+    [string]$FixtureRoot
+)
+$ErrorActionPreference = 'Stop'
+$global:FixtureScriptPath = $FixturePath
+$global:FixtureRoot = $FixtureRoot
+$global:FixtureRetryCount = 0
+$global:FixtureRetryDelays = [Collections.Generic.List[int]]::new()
+$global:FixtureLock = $null
+$global:FixtureExpectedTarget = $null
+$global:FixtureResult = [ordered]@{}
+
+function Invoke-RestMethod {
+    param([string]$Uri)
+    if ($Uri -cne 'https://getmoshi.app/install.ps1') {
+        throw "Unexpected fixture URI: $Uri"
+    }
+    return [IO.File]::ReadAllText(
+        $global:FixtureScriptPath,
+        [Text.UTF8Encoding]::new($false)
+    )
+}
+function Start-Sleep {
+    param([int]$Milliseconds)
+    $global:FixtureRetryCount++
+    $global:FixtureRetryDelays.Add($Milliseconds)
+    if (-not [string]::IsNullOrWhiteSpace($global:FixtureExpectedTarget) -and
+        ([IO.Directory]::Exists($global:FixtureExpectedTarget) -or
+            [IO.File]::Exists($global:FixtureExpectedTarget))) {
+        throw "Moshi retry left a partial destination: $global:FixtureExpectedTarget"
+    }
+    if ($null -ne $global:FixtureLock) {
+        $global:FixtureLock.Dispose()
+        $global:FixtureLock = $null
+    }
+}
+
+try {
+    $command = [IO.File]::ReadAllText(
+        $CommandPath,
+        [Text.UTF8Encoding]::new($false)
+    )
+    & ([scriptblock]::Create($command))
+} finally {
+    if ($null -ne $global:FixtureLock) {
+        $global:FixtureLock.Dispose()
+        $global:FixtureLock = $null
+    }
+    $result = [ordered]@{
+        RetryCount  = $global:FixtureRetryCount
+        RetryDelays = @($global:FixtureRetryDelays)
+        Fixture     = $global:FixtureResult
+    }
+    [IO.File]::WriteAllText(
+        $ResultPath,
+        ($result | ConvertTo-Json -Depth 10 -Compress),
+        [Text.UTF8Encoding]::new($false)
+    )
+}
+'@, $utf8)
+
+        $failure = $null
+        try {
+            & $script:nativeMoshiHookProcess -IncludeErrorOutput `
+                -Executable (Join-Path $PSHOME 'pwsh.exe') `
+                -ArgumentList @(
+                    '-NoLogo', '-NoProfile', '-NonInteractive', '-OutputFormat', 'Text',
+                    '-ExecutionPolicy', 'Bypass', '-File', $runnerPath,
+                    $commandPath, $fixturePath, $resultPath, $fixtureRoot
+                )
+        } catch {
+            $failure = $_.Exception.Message
+        }
+        $result = if ([IO.File]::Exists($resultPath)) {
+            ConvertFrom-Json -InputObject ([IO.File]::ReadAllText(
+                $resultPath, [Text.UTF8Encoding]::new($false)
+            )) -NoEnumerate
+        } else {
+            $null
+        }
+        return [pscustomobject]@{
+            Failure = $failure
+            Result  = $result
+        }
+    } finally {
+        if ([IO.Directory]::Exists($fixtureRoot)) {
+            [IO.Directory]::Delete($fixtureRoot, $true)
+        }
+    }
+}
 function Invoke-MoshiHookProcess {
-    param([string]$Executable, [string[]]$ArgumentList)
+    param([string]$Executable, [string[]]$ArgumentList, [switch]$IncludeErrorOutput)
     $command = $ArgumentList -join ' '
     $script:calls.Add($command)
+    if ($IncludeErrorOutput) { $script:diagnosticCalls.Add($command) }
     if ($command -eq $script:failCommand) { throw 'fixture settings failure' }
     if ($command -eq 'pair') { $script:paired = $true }
     if ($command -eq 'e2ee enable' -and -not $script:keepE2eeOffAfterEnable) {
@@ -98,7 +208,6 @@ function Invoke-MoshiHookQuery {
         default { throw "Unexpected Moshi query: $command" }
     }
 }
-function Remove-IncompleteMoshiReleases { $script:calls.Add('release-check') }
 function Test-Path {
     param($LiteralPath, $PathType)
     if ($LiteralPath -like '*\Moshi\secrets.json') { return $script:paired }
@@ -223,6 +332,7 @@ function New-FixtureDoctorProcess {
 $readyJson = '{"checks":[{"group":"Multiplexers","subject":"herdr","status":"ok"}],"features":[{"id":"sessions","status":"ok"},{"id":"preview","status":"off"}]}'
 function Reset-MoshiFixture {
     $script:calls = [Collections.Generic.List[string]]::new()
+    $script:diagnosticCalls = [Collections.Generic.List[string]]::new()
     $script:warnings = [Collections.Generic.List[object]]::new()
     $script:lockedFiles = [Collections.Generic.List[object]]::new()
     $script:orchLogs = [Collections.Generic.List[object]]::new()
@@ -260,6 +370,7 @@ $originalMoshiPairingToken = $env:MOSHI_PAIRING_TOKEN
 $RootDir = Join-Path $env:ProgramData 'CiEnvironment'
 try {
     $argumentProbeRoot = Join-Path $env:TEMP ('CiEnvironment Moshi Argument Probe-' + [guid]::NewGuid().ToString('N'))
+    $originalPairingToken = $env:MOSHI_PAIRING_TOKEN
     try {
         New-Item -ItemType Directory -Path $argumentProbeRoot -Force | Out-Null
         $argumentProbeScript = Join-Path $argumentProbeRoot 'probe.ps1'
@@ -274,12 +385,96 @@ param([string]$OutputPath, [string]$FilesRoots)
             $argumentProbeOutput, $expectedFilesRoots
         )
         Assert ([IO.File]::ReadAllText($argumentProbeOutput) -ceq $expectedFilesRoots) 'native Moshi process arguments must preserve a Files-root list containing spaces'
+
+        $processProbeScript = Join-Path $argumentProbeRoot 'process-probe.ps1'
+        @'
+param([string]$Mode)
+$text = switch ($Mode) {
+    'stderr' {
+        "`e[31m錯誤來源：安裝檔暫時鎖定`e[0m stderr-secret"
+    }
+    'stdout' {
+        "stdout 備援：安裝檔暫時鎖定"
+    }
+    'environment' {
+        if ([string]::IsNullOrEmpty($env:MOSHI_PAIRING_TOKEN)) {
+            'token=<absent>'
+        } else {
+            "token=$env:MOSHI_PAIRING_TOKEN"
+        }
+    }
+}
+$bytes = [Text.UTF8Encoding]::new($false).GetBytes($text)
+$stream = if ($Mode -eq 'stdout') {
+    [Console]::OpenStandardOutput()
+} else {
+    [Console]::OpenStandardError()
+}
+$stream.Write($bytes, 0, $bytes.Length)
+$stream.Flush()
+exit 23
+'@ | Set-Content -LiteralPath $processProbeScript -Encoding UTF8
+
+        $defaultFailure = $null
+        try {
+            & $script:nativeMoshiHookProcess -Executable (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @(
+                '-NoLogo', '-NoProfile', '-NonInteractive', '-OutputFormat', 'Text',
+                '-File', $processProbeScript, 'stderr'
+            )
+            throw 'native process must fail'
+        } catch {
+            $defaultFailure = $_.Exception.Message
+        }
+        Assert ($defaultFailure -like '*failed with exit code 23.*') 'default process failure must remain exit-code-only'
+        Assert ($defaultFailure -notlike '*錯誤來源*' -and $defaultFailure -notlike '*stderr-secret*') 'default process failure must not persist arbitrary child output'
+
+        $env:MOSHI_PAIRING_TOKEN = 'fixture-inherited-token'
+        $diagnosticFailure = $null
+        try {
+            & $script:nativeMoshiHookProcess -IncludeErrorOutput -Executable (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @(
+                '-NoLogo', '-NoProfile', '-NonInteractive', '-OutputFormat', 'Text',
+                '-File', $processProbeScript, 'environment'
+            )
+            throw 'native process must fail'
+        } catch {
+            $diagnosticFailure = $_.Exception.Message
+        }
+        Assert ($diagnosticFailure -like '*failed with exit code 23.*' -and
+            $diagnosticFailure -like '*token=<absent>*') 'diagnostic child must not inherit the pairing token'
+        Assert ($diagnosticFailure -notlike '*fixture-inherited-token*') 'diagnostic failure must not expose the inherited pairing token'
+
+        $diagnosticFailure = $null
+        try {
+            & $script:nativeMoshiHookProcess -IncludeErrorOutput -Executable (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @(
+                '-NoLogo', '-NoProfile', '-NonInteractive', '-OutputFormat', 'Text',
+                '-File', $processProbeScript, 'stderr'
+            )
+            throw 'native process must fail'
+        } catch {
+            $diagnosticFailure = $_.Exception.Message
+        }
+        Assert ($diagnosticFailure -like '*錯誤來源：安裝檔暫時鎖定*') 'diagnostic stderr must preserve UTF-8 text'
+        Assert ($diagnosticFailure -notmatch '\x1B\[') 'diagnostic stderr must strip ANSI control sequences'
+
+        $diagnosticFailure = $null
+        try {
+            & $script:nativeMoshiHookProcess -IncludeErrorOutput -Executable (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @(
+                '-NoLogo', '-NoProfile', '-NonInteractive', '-OutputFormat', 'Text',
+                '-File', $processProbeScript, 'stdout'
+            )
+            throw 'native process must fail'
+        } catch {
+            $diagnosticFailure = $_.Exception.Message
+        }
+        Assert ($diagnosticFailure -like '*stdout 備援：安裝檔暫時鎖定*') 'diagnostics must fall back to UTF-8 stdout when stderr is empty'
     } finally {
+        $env:MOSHI_PAIRING_TOKEN = $originalPairingToken
         if ([IO.Directory]::Exists($argumentProbeRoot)) {
             [IO.Directory]::Delete($argumentProbeRoot, $true)
         }
     }
 
+    $capturedInstallerCommand = $null
     foreach ($hostName in 'MONEY-PC', 'MONEY-LP3', 'MONEY-SLS2', 'MONEY-LP8') {
         $env:COMPUTERNAME = $hostName
         $env:Path = 'C:\Windows\System32'
@@ -292,6 +487,13 @@ param([string]$OutputPath, [string]$FilesRoots)
         Assert ($installerCalls.Count -eq 1) 'run one installer'
         $installerCommand = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String(($installerCalls[0] -split ' ')[-1]))
         Assert ($installerCommand -match '\s-SkipService\b') 'installer must not start a daemon before settings or block Start-Process -Wait'
+        Assert ($diagnosticCalls.Count -eq 1 -and $diagnosticCalls[0] -ceq $installerCalls[0]) 'only the bootstrap installer may opt into child error output'
+        Assert ($installerCalls[0] -match '(^| )-OutputFormat Text( |$)') 'installer child must force text output instead of CLIXML'
+        Assert ($installerCommand -match '\$PSStyle\.OutputRendering' -and
+            $installerCommand -match 'Get-Variable -Name PSStyle') 'installer child must guard and disable PSStyle rendering'
+        Assert ($installerCommand -match '\[IO\.Directory\]::Move' -and
+            $installerCommand -match 'ERROR_SHARING_VIOLATION|0x80070020') 'installer child must atomically retry transient staging moves'
+        if ($null -eq $capturedInstallerCommand) { $capturedInstallerCommand = $installerCommand }
         $moshiBin = Join-Path $env:LOCALAPPDATA 'Programs\Moshi Hook\bin'
         Assert (($env:Path -split ';') -contains $moshiBin) 'refresh the current process PATH after child installer'
         Assert (($env:Path -split ';') -contains 'C:\Windows\System32') 'preserve existing process PATH entries'
@@ -336,6 +538,119 @@ param([string]$OutputPath, [string]$FilesRoots)
         Assert ($doctorDisposed) 'dispose diagnostic process'
         Assert (-not $calls.Contains('handoff-cleanup')) 'standalone setup must not delete the orchestrator handoff'
     }
+
+    $lockFixture = @'
+[CmdletBinding()]
+param([switch]$SkipService)
+Set-StrictMode -Version Latest
+$source = Join-Path $global:FixtureRoot '.staging-lock-fixture'
+$target = Join-Path $global:FixtureRoot 'v0.4.73-lock-fixture'
+$sourceFile = Join-Path $source 'moshi-hook.exe'
+[void][IO.Directory]::CreateDirectory($source)
+[void][IO.Directory]::CreateDirectory($target)
+[IO.File]::WriteAllText($sourceFile, 'fixture-lock')
+$global:FixtureExpectedTarget = $target
+$global:FixtureLock = [IO.File]::Open(
+    $sourceFile,
+    [IO.FileMode]::Open,
+    [IO.FileAccess]::Read,
+    [IO.FileShare]::Read
+)
+Move-Item -LiteralPath $source -Destination $target
+$global:FixtureResult = [ordered]@{
+    TargetFileExists = [IO.File]::Exists((Join-Path $target 'moshi-hook.exe'))
+    StagingExists    = [IO.Directory]::Exists($source)
+}
+'@
+    $lockResult = Invoke-MoshiInstallerFixture `
+        -InstallerCommand $capturedInstallerCommand `
+        -FixtureSource $lockFixture
+    Assert ($null -eq $lockResult.Failure) "locked installer move must recover: $($lockResult.Failure)"
+    Assert ($lockResult.Result.RetryCount -eq 1 -and
+        @($lockResult.Result.RetryDelays).Count -eq 1 -and
+        $lockResult.Result.RetryDelays[0] -eq 250) 'locked installer move must retry exactly once after the first transient failure'
+    Assert ($lockResult.Result.Fixture.TargetFileExists -and
+        -not $lockResult.Result.Fixture.StagingExists) 'locked installer move must atomically replace the empty release target'
+
+    $nonEmptyFixture = @'
+[CmdletBinding()]
+param([switch]$SkipService)
+Set-StrictMode -Version Latest
+$source = Join-Path $global:FixtureRoot '.staging-nonempty-fixture'
+$target = Join-Path $global:FixtureRoot 'v0.4.73-nonempty-fixture'
+[void][IO.Directory]::CreateDirectory($source)
+[void][IO.Directory]::CreateDirectory($target)
+[IO.File]::WriteAllText((Join-Path $source 'moshi-hook.exe'), 'fixture-new')
+[IO.File]::WriteAllText((Join-Path $target 'preserve.txt'), 'fixture-existing')
+Move-Item -LiteralPath $source -Destination $target
+'@
+    $nonEmptyResult = Invoke-MoshiInstallerFixture `
+        -InstallerCommand $capturedInstallerCommand `
+        -FixtureSource $nonEmptyFixture
+    Assert ($null -ne $nonEmptyResult.Failure -and
+        $nonEmptyResult.Failure -like '*non-empty Moshi release target*') 'staging rename must reject an existing non-empty release target'
+    Assert ($nonEmptyResult.Result.RetryCount -eq 0) 'non-empty release target rejection must not retry'
+
+    $missingParentFixture = @'
+[CmdletBinding()]
+param([switch]$SkipService)
+Set-StrictMode -Version Latest
+$source = Join-Path $global:FixtureRoot '.staging-missing-parent-fixture'
+$target = Join-Path (Join-Path $global:FixtureRoot 'missing-parent') 'v0.4.73-missing-parent-fixture'
+[void][IO.Directory]::CreateDirectory($source)
+[IO.File]::WriteAllText((Join-Path $source 'moshi-hook.exe'), 'fixture-new')
+Move-Item -LiteralPath $source -Destination $target
+'@
+    $missingParentResult = Invoke-MoshiInstallerFixture `
+        -InstallerCommand $capturedInstallerCommand `
+        -FixtureSource $missingParentFixture
+    Assert ($null -ne $missingParentResult.Failure) 'atomic move must fail when the destination parent does not exist'
+    Assert ($missingParentResult.Result.RetryCount -eq 0) 'atomic move must not retry a non-lock destination-parent error'
+
+    $utf8Fixture = @'
+[CmdletBinding()]
+param([switch]$SkipService)
+throw '安裝器診斷：UTF-8 內容必須保留'
+'@
+    $utf8Result = Invoke-MoshiInstallerFixture `
+        -InstallerCommand $capturedInstallerCommand `
+        -FixtureSource $utf8Fixture
+    Assert ($utf8Result.Failure -like '*安裝器診斷：UTF-8 內容必須保留*') 'encoded installer child must emit UTF-8 diagnostics through -OutputFormat Text'
+
+    $passthroughFixture = @'
+[CmdletBinding()]
+param([switch]$SkipService)
+Set-StrictMode -Version Latest
+$sourcePath = Join-Path $global:FixtureRoot 'path-source.txt'
+$pathTarget = Join-Path $global:FixtureRoot 'path-target.txt'
+$pipelineSource = Join-Path $global:FixtureRoot 'pipeline-source.txt'
+$pipelineTarget = Join-Path $global:FixtureRoot 'pipeline-target.txt'
+$existingDirectory = Join-Path $global:FixtureRoot 'existing-directory'
+$directorySource = Join-Path $global:FixtureRoot 'directory-source.txt'
+[IO.File]::WriteAllText($sourcePath, 'path-new')
+[IO.File]::WriteAllText($pathTarget, 'path-old')
+[IO.File]::WriteAllText($pipelineSource, 'pipeline')
+[IO.File]::WriteAllText($directorySource, 'directory')
+[void][IO.Directory]::CreateDirectory($existingDirectory)
+Move-Item -Path $sourcePath -Destination $pathTarget -Force
+Get-Item -LiteralPath $pipelineSource | Move-Item -Destination $pipelineTarget
+Move-Item -LiteralPath $directorySource -Destination $existingDirectory
+$global:FixtureResult = [ordered]@{
+    ForceOverwrite = [IO.File]::ReadAllText($pathTarget) -ceq 'path-new'
+    PipelineMove   = [IO.File]::ReadAllText($pipelineTarget) -ceq 'pipeline'
+    ExistingTarget = [IO.File]::ReadAllText(
+        (Join-Path $existingDirectory 'directory-source.txt')
+    ) -ceq 'directory'
+}
+'@
+    $passthroughResult = Invoke-MoshiInstallerFixture `
+        -InstallerCommand $capturedInstallerCommand `
+        -FixtureSource $passthroughFixture
+    Assert ($null -eq $passthroughResult.Failure) "Move-Item passthrough must remain compatible: $($passthroughResult.Failure)"
+    Assert ($passthroughResult.Result.RetryCount -eq 0) 'Move-Item passthrough must not enter the transient retry loop'
+    Assert ($passthroughResult.Result.Fixture.ForceOverwrite -and
+        $passthroughResult.Result.Fixture.PipelineMove -and
+        $passthroughResult.Result.Fixture.ExistingTarget) 'Move-Item proxy must preserve Path, Force, pipeline, and existing-directory behavior under strict mode'
 
     Reset-MoshiFixture
     $script:e2eeEnabled = $true
