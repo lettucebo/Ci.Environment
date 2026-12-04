@@ -105,7 +105,7 @@ iex (Invoke-RestMethod 'https://raw.githubusercontent.com/lettucebo/Ci.Environme
 
 ### Step 2: NVIDIA Driver + Hardware Setup (Optional)
 
-Run as Administrator (Windows PowerShell 5.1 is supported). Step 2 installs the latest NVIDIA Studio or Game Ready DCH driver for a supported GPU, with a clean install that resets NVIDIA settings; it never reboots automatically. It also installs Wacom and applicable Epson L3550 drivers, plus `MONEY-PC` power, RTX 3080 recovery, NZXT CAM, and DisplayLink setup.
+Run as Administrator (Windows PowerShell 5.1 is supported). Step 2 installs the latest NVIDIA Studio or Game Ready DCH driver for a supported GPU, with a clean install that resets NVIDIA settings; it never reboots automatically. It also installs Wacom and an applicable Epson L3550 **3.80.05** driver after verifying that queue's PnP identity and compatible WSD, USBPRINT, or RAW/LPR connection. The script selects the native x64 or ARM64 INF and only replaces the known Epson V4 / Microsoft IPP class drivers after version and printer-environment verification; unsupported IPP connections are left unchanged. `MONEY-PC` also gets the power, RTX 3080 recovery, NZXT CAM, and DisplayLink setup.
 
 [Open `02.Driver.ps1`](./Environment/ENVIRONMENT-MONEY-INSTALL/02.Driver.ps1)
 

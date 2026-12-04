@@ -105,7 +105,7 @@ iex (Invoke-RestMethod 'https://raw.githubusercontent.com/lettucebo/Ci.Environme
 
 ### 步驟 2：NVIDIA 驅動程式與硬體設定（選擇性）
 
-請以系統管理員身分執行（支援 Windows PowerShell 5.1）。步驟 2 會在有支援 GPU 時安裝最新版 NVIDIA Studio／Game Ready DCH driver，並以 clean install 重設 NVIDIA 設定；不會自動重開機。也會處理 Wacom、適用的 Epson L3550 driver，以及 `MONEY-PC` 的電源、RTX 3080 復原、NZXT CAM 與 DisplayLink 設定。
+請以系統管理員身分執行（支援 Windows PowerShell 5.1）。步驟 2 會在有支援 GPU 時安裝最新版 NVIDIA Studio／Game Ready DCH driver，並以 clean install 重設 NVIDIA 設定；不會自動重開機。也會處理 Wacom，以及在驗證該佇列的 PnP 身分與相容 WSD、USBPRINT 或 RAW/LPR 連線後安裝適用的 Epson L3550 **3.80.05** 驅動。腳本會依架構選用原生 x64／ARM64 INF，並在版本與 printer environment 相符後才替換既知 Epson V4／Microsoft IPP class driver；不支援的 IPP 連線會保持不變。`MONEY-PC` 另會套用電源、RTX 3080 復原、NZXT CAM 與 DisplayLink 設定。
 
 [開啟 `02.Driver.ps1`](./Environment/ENVIRONMENT-MONEY-INSTALL/02.Driver.ps1)
 

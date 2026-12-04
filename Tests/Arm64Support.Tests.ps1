@@ -111,7 +111,9 @@ function Test-PowerShell51ParserCompatibility {
         'Environment\ENVIRONMENT-MONEY-INSTALL\00.PreConfig.ps1'
     $installAll = Join-Path $root `
         'Environment\ENVIRONMENT-MONEY-INSTALL\Install-All.ps1'
-    $snapshotFiles = @($preConfig, $installAll) | ForEach-Object {
+    $driver = Join-Path $root `
+        'Environment\ENVIRONMENT-MONEY-INSTALL\02.Driver.ps1'
+    $snapshotFiles = @($preConfig, $installAll, $driver) | ForEach-Object {
         $snapshot = Join-Path $script:TestRoot (
             'PS51-' + [IO.Path]::GetFileName($_)
         )
@@ -142,7 +144,7 @@ if (`$failed) { exit 1 }
     & $powershell51 -NoLogo -NoProfile -NonInteractive `
         -EncodedCommand $encoded
     Assert ($LASTEXITCODE -eq 0) `
-        'PowerShell 5.1 must parse 00.PreConfig.ps1 and Install-All.ps1'
+        'PowerShell 5.1 must parse 00.PreConfig.ps1, 02.Driver.ps1, and Install-All.ps1'
 }
 
 function Test-PowerShellArm64MsiFlow {
@@ -436,13 +438,280 @@ function Test-EpsonArchitectureSelection {
     $driver = Join-Path $root `
         'Environment\ENVIRONMENT-MONEY-INSTALL\02.Driver.ps1'
     $ast = Get-TestAst -Path $driver
-    Import-TestFunction -Ast $ast -Name Get-EpsonL3550DriverInfName
+    foreach ($name in @(
+            'Get-EpsonL3550DriverInfName',
+            'Get-EpsonL3550PrinterEnvironment'
+        )) {
+        Import-TestFunction -Ast $ast -Name $name
+    }
     Assert ((Get-EpsonL3550DriverInfName -Architecture 'ARM64') `
         -ceq 'E1BF1BZE.INF') `
         'ARM64 must select the Epson ARM64 INF'
     Assert ((Get-EpsonL3550DriverInfName -Architecture 'X64') `
         -ceq 'E1WF1BZE.INF') `
         'x64 must retain the Epson x64 INF'
+    Assert ((Get-EpsonL3550PrinterEnvironment -Architecture 'ARM64') `
+        -ceq 'Windows ARM64') `
+        'ARM64 must use the native printer environment'
+    Assert ((Get-EpsonL3550PrinterEnvironment -Architecture 'X64') `
+        -ceq 'Windows x64') `
+        'x64 must retain the x64 printer environment'
+}
+
+function Test-EpsonL3550QueueChecks {
+    $driver = Join-Path $root `
+        'Environment\ENVIRONMENT-MONEY-INSTALL\02.Driver.ps1'
+    $ast = Get-TestAst -Path $driver
+    foreach ($name in @(
+            'Get-EpsonL3550PropertyValue',
+            'Get-EpsonL3550CandidateQueues',
+            'Test-EpsonL3550HardwareId',
+            'Test-EpsonL3550QueueCompatibility',
+            'Get-EpsonL3550UnchangedQueue',
+            'Set-EpsonL3550QueueDriver'
+        )) {
+        Import-TestFunction -Ast $ast -Name $name
+    }
+
+    $script:epsonQueue = [pscustomobject]@{
+        Name = 'EPSON L3550'
+        Type = 'Local'
+        DriverName = 'Microsoft IPP Class Driver'
+        PortName = 'WSD-1234'
+    }
+    $script:epsonModel = 'L3550 Series'
+    $script:epsonInstallProtocol = 1
+    $script:epsonIppUrl = $null
+    $script:epsonHardwareId = 'WSDPRINT\EPSONL3550_Series3CD1'
+    $script:epsonPortMode = 'WSD'
+    $script:epsonFreshQueue = $script:epsonQueue | Select-Object *
+    $script:epsonCompatibilityChangesQueue = $false
+    $script:epsonSetWrites = 0
+    $script:epsonSetThrows = $false
+
+    function Get-ItemProperty {
+        param($LiteralPath, $ErrorAction)
+        if ([string]$LiteralPath -like '*\PnPData') {
+            return [pscustomobject]@{
+                HardwareID = $script:epsonHardwareId
+                Manufacturer = 'EPSON'
+                Model = $script:epsonModel
+            }
+        }
+        return [pscustomobject]@{ 'Install Protocol' = $script:epsonInstallProtocol }
+    }
+    function Get-PrinterPort {
+        param($ErrorAction)
+        if ($script:epsonPortMode -eq 'TCP') {
+            return [pscustomobject]@{
+                Name = $script:epsonQueue.PortName
+                PortMonitor = 'Standard TCP/IP Port'
+                Protocol = 1
+                CimClass = [pscustomobject]@{
+                    CimClassName = 'MSFT_TcpIpPrinterPort'
+                }
+            }
+        }
+        return [pscustomobject]@{
+            Name = $script:epsonQueue.PortName
+            PortMonitor = 'WSD Port'
+            IppUrl = $script:epsonIppUrl
+            CimClass = [pscustomobject]@{ CimClassName = 'MSFT_AdaptivePrinterPort' }
+        }
+    }
+    function Get-Printer {
+        param($ErrorAction)
+        return $script:epsonFreshQueue | Select-Object *
+    }
+    function Set-Printer {
+        param($InputObject, $DriverName, $Confirm, $ErrorAction)
+        $script:epsonSetWrites++
+        if ($script:epsonSetThrows) { throw 'fixture switch failure' }
+        $script:epsonFreshQueue.DriverName = $DriverName
+    }
+
+    try {
+        $script:epsonQueue.Name = 'Home Printer'
+        Assert (@(Get-EpsonL3550CandidateQueues `
+            -Printers @($script:epsonQueue)).Count -eq 1) `
+            'an L3550 queue must still be found after it is renamed'
+        Assert (@(Get-EpsonL3550CandidateQueues -Printers @()).Count -eq 0) `
+            'no printers must remain a no-op'
+        $script:epsonQueue.Name = 'EPSON L3550'
+
+        Assert ([string]::IsNullOrWhiteSpace(
+            (Test-EpsonL3550QueueCompatibility -Queue $script:epsonQueue)
+        )) 'the Epson L3550 WSD queue must be eligible'
+
+        $script:epsonHardwareId = 'WSDPRINT\NOTEPSONL3550_Series3CD1'
+        $script:epsonModel = ''
+        Assert (-not [string]::IsNullOrWhiteSpace(
+            (Test-EpsonL3550QueueCompatibility -Queue $script:epsonQueue)
+        )) 'a lookalike HardwareID must not match the Epson L3550 ID'
+        $script:epsonHardwareId = 'WSDPRINT\EPSONL3550_Series3CD1'
+        $script:epsonModel = 'L3550 Series'
+
+        $script:epsonPortMode = 'TCP'
+        $script:epsonHardwareId = "LPTENUM\EPSONL3550_Series3CD1`n"
+        $script:epsonModel = ''
+        Assert (-not [string]::IsNullOrWhiteSpace(
+            (Test-EpsonL3550QueueCompatibility -Queue $script:epsonQueue)
+        )) 'HardwareID with a trailing newline must be rejected'
+
+        $script:epsonPortMode = 'WSD'
+        $script:epsonHardwareId = "WSDPRINT\EPSONL3550_Series3CD1$([char]0x00AD)"
+        $script:epsonModel = 'L3550 Series'
+        Assert (-not [string]::IsNullOrWhiteSpace(
+            (Test-EpsonL3550QueueCompatibility -Queue $script:epsonQueue)
+        )) 'HardwareID with a soft hyphen must be rejected'
+        $script:epsonHardwareId = 'WSDPRINT\EPSONL3550_Series3CD1'
+
+        $script:epsonInstallProtocol = 2
+        Assert (-not [string]::IsNullOrWhiteSpace(
+            (Test-EpsonL3550QueueCompatibility -Queue $script:epsonQueue)
+        )) 'APMON IPP queues must be rejected'
+        $script:epsonInstallProtocol = 1
+
+        foreach ($model in @(
+                'L3250 Series',
+                'WF-C5790 Series',
+                'ET-16600 Series',
+                'L3550-1 Series',
+                'EPSONWF-L3550 Series'
+            )) {
+            $script:epsonModel = $model
+            Assert (-not [string]::IsNullOrWhiteSpace(
+                (Test-EpsonL3550QueueCompatibility -Queue $script:epsonQueue)
+            )) "non-L3550 model '$model' must be rejected"
+        }
+        $script:epsonModel = 'L3550 Series'
+
+        $script:epsonCompatibilityChangesQueue = $true
+        function Test-EpsonL3550QueueCompatibility {
+            param($Queue)
+            if ($script:epsonCompatibilityChangesQueue) {
+                $script:epsonFreshQueue.DriverName = 'User-selected driver'
+                $script:epsonCompatibilityChangesQueue = $false
+            }
+            return $null
+        }
+        $issue = Set-EpsonL3550QueueDriver `
+            -Reference ($script:epsonQueue | Select-Object *)
+        Assert ($issue -match 'changed during the final compatibility check') `
+            'a concurrent change during the final check must stop the write'
+        Assert ($script:epsonSetWrites -eq 0) `
+            'a concurrent queue change must receive zero writes'
+
+        $script:epsonFreshQueue.DriverName = 'Microsoft IPP Class Driver'
+        $issue = Set-EpsonL3550QueueDriver `
+            -Reference ($script:epsonQueue | Select-Object *)
+        Assert ($null -eq $issue) 'an unchanged L3550 queue must switch once'
+        Assert ($script:epsonSetWrites -eq 1) `
+            'a successful switch must issue exactly one write'
+    } finally {
+        foreach ($name in @(
+                'Get-ItemProperty',
+                'Get-PrinterPort',
+                'Get-Printer',
+                'Set-Printer',
+                'Test-EpsonL3550QueueCompatibility'
+            )) {
+            Remove-Item -LiteralPath "Function:\$name" -Force `
+                -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Test-EpsonL3550Registration {
+    $driver = Join-Path $root `
+        'Environment\ENVIRONMENT-MONEY-INSTALL\02.Driver.ps1'
+    $ast = Get-TestAst -Path $driver
+    Import-TestFunction -Ast $ast -Name Register-EpsonL3550PrinterDriver
+
+    $script:epsonPnputilExit = 0
+    $script:epsonDriverVersion = [uint64]844768527843328
+    $script:epsonAddEnvironment = $null
+    $script:epsonProcesses = @()
+    function Get-NativeSystemExecutable { param($Name) "C:\Fixture\$Name" }
+    function Start-Process {
+        param(
+            $FilePath,
+            $ArgumentList,
+            [switch]$Wait,
+            [switch]$PassThru,
+            [switch]$NoNewWindow,
+            $ErrorAction
+        )
+        $script:epsonProcesses += [pscustomobject]@{
+            FilePath = $FilePath
+            ArgumentList = $ArgumentList
+        }
+        $exitCode = if ($FilePath -like '*pnputil.exe') {
+            $script:epsonPnputilExit
+        } else {
+            0
+        }
+        return [pscustomobject]@{ ExitCode = $exitCode }
+    }
+    function Add-PrinterDriver {
+        param($Name, $PrinterEnvironment, $Confirm, $ErrorAction)
+        $script:epsonAddEnvironment = $PrinterEnvironment
+    }
+    function Get-PrinterDriver {
+        param($Name, $PrinterEnvironment, $ErrorAction)
+        return [pscustomobject]@{
+            Name = $Name
+            PrinterEnvironment = $PrinterEnvironment
+            DriverVersion = $script:epsonDriverVersion
+        }
+    }
+    function Start-Sleep { param($Seconds) }
+    function Show-Warning { param($Message, $Emoji) }
+
+    try {
+        $result = Register-EpsonL3550PrinterDriver `
+            -InfPath 'C:\Temp\E1BF1BZE.INF' `
+            -PrinterEnvironment 'Windows ARM64'
+        Assert ($result -eq 'registered') 'ARM64 registration must complete'
+        Assert ($script:epsonAddEnvironment -ceq 'Windows ARM64') `
+            'Add-PrinterDriver must receive Windows ARM64'
+        $pnputilCall = @($script:epsonProcesses | Where-Object {
+                $_.FilePath -like '*pnputil.exe'
+            })[-1]
+        Assert ($pnputilCall.ArgumentList[1] -ceq '"C:\Temp\E1BF1BZE.INF"') `
+            'pnputil must receive a quoted INF path'
+
+        $script:epsonPnputilExit = 3010
+        $script:epsonAddEnvironment = $null
+        $result = Register-EpsonL3550PrinterDriver `
+            -InfPath 'C:\Temp\E1BF1BZE.INF' `
+            -PrinterEnvironment 'Windows ARM64'
+        Assert ($result -eq 'reboot_required') 'pnputil 3010 must require a reboot'
+        Assert ($null -eq $script:epsonAddEnvironment) `
+            'pnputil 3010 must leave the driver and queue unchanged'
+
+        $script:epsonPnputilExit = 0
+        $script:epsonDriverVersion = 844768306561024
+        $staleThrew = $false
+        try {
+            Register-EpsonL3550PrinterDriver `
+                -InfPath 'C:\Temp\E1BF1BZE.INF' `
+                -PrinterEnvironment 'Windows ARM64' | Out-Null
+        } catch { $staleThrew = $true }
+        Assert $staleThrew 'a stale Epson driver must fail version verification'
+    } finally {
+        foreach ($name in @(
+                'Get-NativeSystemExecutable',
+                'Start-Process',
+                'Add-PrinterDriver',
+                'Get-PrinterDriver',
+                'Start-Sleep',
+                'Show-Warning'
+            )) {
+            Remove-Item -LiteralPath "Function:\$name" -Force `
+                -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 function Test-GitArm64ReplacementProvenance {
@@ -997,6 +1266,14 @@ $tests = @(
     [pscustomobject]@{
         Name = 'Epson architecture INF selection'
         Action = ${function:Test-EpsonArchitectureSelection}
+    },
+    [pscustomobject]@{
+        Name = 'Epson L3550 queue checks'
+        Action = ${function:Test-EpsonL3550QueueChecks}
+    },
+    [pscustomobject]@{
+        Name = 'Epson L3550 registration'
+        Action = ${function:Test-EpsonL3550Registration}
     },
     [pscustomobject]@{
         Name = 'Git ARM64 replacement provenance'

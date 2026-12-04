@@ -720,6 +720,250 @@ function Get-EpsonL3550DriverInfName {
     }
 }
 
+function Get-EpsonL3550PrinterEnvironment {
+    param([Parameter(Mandatory)][string]$Architecture)
+    switch ($Architecture) {
+        'ARM64' { return 'Windows ARM64' }
+        'X64' { return 'Windows x64' }
+        default { throw "Epson L3550 printer environment for '$Architecture' is not supported." }
+    }
+}
+
+function Get-EpsonL3550PropertyValue {
+    param(
+        [AllowNull()]$InputObject,
+        [Parameter(Mandatory)][string]$Name
+    )
+    if ($null -eq $InputObject) { return $null }
+    $property = $InputObject.PSObject.Properties[$Name]
+    if ($null -eq $property) { return $null }
+    return $property.Value
+}
+
+function Get-EpsonL3550CandidateQueues {
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyCollection()]
+        [object[]]$Printers
+    )
+    return @($Printers | Where-Object {
+            $_.Type -eq 'Local' -and
+                $_.DriverName -ne 'EPSON L3550 Series' -and
+                (
+                    $_.Name -match '(?i)L3550' -or
+                    $_.DriverName -in @(
+                        'Epson ESC/P-R V4 Class Driver',
+                        'Microsoft IPP Class Driver'
+                    )
+                )
+        })
+}
+
+function Test-EpsonL3550HardwareId {
+    param(
+        [AllowNull()]$Value,
+        [string]$Transport
+    )
+    $transports = if ([string]::IsNullOrWhiteSpace($Transport)) {
+        @('USBPRINT', 'WSDPRINT', 'LPTENUM')
+    } else {
+        @($Transport)
+    }
+    foreach ($current in $transports) {
+        if ([string]::Equals(
+            [string]$Value,
+            "$current\EPSONL3550_Series3CD1",
+            [StringComparison]::OrdinalIgnoreCase
+        )) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Test-EpsonL3550QueueCompatibility {
+    param([Parameter(Mandatory)]$Queue)
+
+    if ($Queue.DriverName -notin @(
+        'Epson ESC/P-R V4 Class Driver',
+        'Microsoft IPP Class Driver'
+    )) {
+        return "driver '$($Queue.DriverName)' is not an approved class driver"
+    }
+
+    try {
+        $pnpDataPath = "HKLM:\SYSTEM\CurrentControlSet\Control\Print\Printers\$($Queue.Name)\PnPData"
+        $pnpData = Get-ItemProperty -LiteralPath $pnpDataPath -ErrorAction Stop
+    } catch {
+        return "could not verify Epson L3550 device identity: $($_.Exception.Message)"
+    }
+    $hardwareIds = @(Get-EpsonL3550PropertyValue `
+        -InputObject $pnpData -Name 'HardwareID')
+    $model = [string](Get-EpsonL3550PropertyValue `
+        -InputObject $pnpData -Name 'Model')
+    $manufacturer = [string](Get-EpsonL3550PropertyValue `
+        -InputObject $pnpData -Name 'Manufacturer')
+    $exactModel = [regex]::IsMatch(
+        $model,
+        '(?i)^(?:EPSON[\s-]*)?L[\s-]*3550(?:[\s-]+SERIES)?$'
+    )
+    if (-not [string]::IsNullOrWhiteSpace($model) -and -not $exactModel) {
+        return "PnPData.Model '$model' is not Epson L3550"
+    }
+    $hasExactId = @($hardwareIds | Where-Object {
+            Test-EpsonL3550HardwareId -Value $_
+        }).Count -gt 0
+    $hasExactModel = $manufacturer -match '(?i)EPSON' -and $exactModel
+    if (-not $hasExactId -and -not $hasExactModel) {
+        return 'queue has no verified Epson L3550 identity'
+    }
+
+    try {
+        $ports = @(Get-PrinterPort -ErrorAction Stop | Where-Object {
+                $_.Name -ceq $Queue.PortName
+            })
+    } catch {
+        return "could not read printer port '$($Queue.PortName)': $($_.Exception.Message)"
+    }
+    if ($ports.Count -ne 1) {
+        return "port '$($Queue.PortName)' did not resolve exactly once"
+    }
+    $port = $ports[0]
+    $monitor = [string](Get-EpsonL3550PropertyValue -InputObject $port -Name 'PortMonitor')
+    $className = $null
+    if ($port.CimClass) { $className = $port.CimClass.CimClassName }
+
+    if ($className -eq 'MSFT_TcpIpPrinterPort' -or
+        $className -eq 'MSFT_LprPrinterPort' -or
+        $monitor -ieq 'Standard TCP/IP Port') {
+        $protocol = Get-EpsonL3550PropertyValue -InputObject $port -Name 'Protocol'
+        if ($protocol -in @(1, 2, '1', '2', 'RAW', 'LPR')) { return $null }
+        return "Standard TCP/IP protocol '$protocol' is not RAW or LPR"
+    }
+    if ($monitor -ieq 'USB Monitor') {
+        if ($Queue.PortName -match '(?i)^USB\d+$' -and
+            @($hardwareIds | Where-Object {
+                    Test-EpsonL3550HardwareId -Value $_ -Transport 'USBPRINT'
+                }).Count -gt 0) {
+            return $null
+        }
+        return 'USB port is not a verified traditional Epson L3550 connection'
+    }
+    if ($className -eq 'MSFT_AdaptivePrinterPort' -or
+        $monitor -ieq 'WSD Port') {
+        if (-not [string]::IsNullOrWhiteSpace([string](
+            Get-EpsonL3550PropertyValue -InputObject $port -Name 'IppUrl'
+        ))) {
+            return 'APMON port is an IPP endpoint'
+        }
+        try {
+            $wsdPath = "HKLM:\SYSTEM\CurrentControlSet\Control\Print\Monitors\WSD Port\Ports\$($Queue.PortName)"
+            $wsd = Get-ItemProperty -LiteralPath $wsdPath -ErrorAction Stop
+            $installProtocol = Get-EpsonL3550PropertyValue `
+                -InputObject $wsd -Name 'Install Protocol'
+            if ([int]$installProtocol -ne 1) {
+                return "APMON Install Protocol '$installProtocol' is not WSD (1)"
+            }
+            if (@($hardwareIds | Where-Object {
+                    Test-EpsonL3550HardwareId -Value $_ -Transport 'WSDPRINT'
+                }).Count -eq 0) {
+                return 'APMON port has no Epson L3550 WSDPRINT identity'
+            }
+            return $null
+        } catch {
+            return "could not verify APMON WSD protocol: $($_.Exception.Message)"
+        }
+    }
+    return "printer port monitor '$monitor' is not supported"
+}
+
+function Get-EpsonL3550UnchangedQueue {
+    param([Parameter(Mandatory)]$Reference)
+    $matches = @(Get-Printer -ErrorAction Stop | Where-Object {
+            $_.Name -ceq $Reference.Name
+        })
+    if ($matches.Count -ne 1) { return $null }
+    $current = $matches[0]
+    if ($current.Type -ne $Reference.Type -or
+        $current.DriverName -cne $Reference.DriverName -or
+        $current.PortName -cne $Reference.PortName) {
+        return $null
+    }
+    return $current
+}
+
+function Register-EpsonL3550PrinterDriver {
+    param(
+        [Parameter(Mandatory)][string]$InfPath,
+        [Parameter(Mandatory)][string]$PrinterEnvironment
+    )
+    $expectedVersion = [uint64]844768527843328
+    $pnputil = Start-Process `
+        -FilePath (Get-NativeSystemExecutable -Name 'pnputil.exe') `
+        -ArgumentList @('/add-driver', "`"$InfPath`"") `
+        -Wait -PassThru -NoNewWindow -ErrorAction Stop
+    if ($pnputil.ExitCode -eq 3010) { return 'reboot_required' }
+    if ($pnputil.ExitCode -ne 0) {
+        throw "pnputil /add-driver exited with code $($pnputil.ExitCode)."
+    }
+
+    try {
+        Add-PrinterDriver `
+            -Name 'EPSON L3550 Series' `
+            -PrinterEnvironment $PrinterEnvironment `
+            -Confirm:$false `
+            -ErrorAction Stop
+    } catch {
+        Show-Warning -Message "Add-PrinterDriver failed ($($_.Exception.Message)); retrying via printui /ia."
+        $printui = Start-Process `
+            -FilePath (Get-NativeSystemExecutable -Name 'rundll32.exe') `
+            -ArgumentList ('printui.dll,PrintUIEntry /ia /m "EPSON L3550 Series" /f "{0}" /q' -f $InfPath) `
+            -Wait -PassThru -NoNewWindow -ErrorAction Stop
+        if ($printui.ExitCode -ne 0) {
+            Show-Warning -Message "printui /ia exited with code $($printui.ExitCode); verifying registration."
+        }
+        Start-Sleep -Seconds 2
+    }
+    $drivers = @(Get-PrinterDriver `
+        -Name 'EPSON L3550 Series' `
+        -PrinterEnvironment $PrinterEnvironment `
+        -ErrorAction SilentlyContinue | Where-Object {
+            $_.PrinterEnvironment -ceq $PrinterEnvironment -and
+                [uint64]$_.DriverVersion -eq $expectedVersion
+        })
+    if ($drivers.Count -ne 1) {
+        throw "The registered Epson L3550 driver does not match '$PrinterEnvironment' version 3.80.05.00."
+    }
+    return 'registered'
+}
+
+function Set-EpsonL3550QueueDriver {
+    param([Parameter(Mandatory)]$Reference)
+    $fresh = Get-EpsonL3550UnchangedQueue -Reference $Reference
+    if (-not $fresh) { return 'queue changed before switching' }
+    $issue = Test-EpsonL3550QueueCompatibility -Queue $fresh
+    if ($issue) { return $issue }
+    $final = Get-EpsonL3550UnchangedQueue -Reference $fresh
+    if (-not $final) { return 'queue changed during the final compatibility check' }
+    try {
+        Set-Printer `
+            -InputObject $final `
+            -DriverName 'EPSON L3550 Series' `
+            -Confirm:$false `
+            -ErrorAction Stop
+        $after = @(Get-Printer -ErrorAction Stop | Where-Object {
+                $_.Name -ceq $final.Name
+            })
+        if ($after.Count -ne 1 -or
+            $after[0].DriverName -cne 'EPSON L3550 Series') {
+            return 'driver switch verification failed; no second queue write was attempted'
+        }
+    } catch {
+        return "$($_.Exception.Message); no second queue write was attempted"
+    }
+    return $null
+}
+
 function Install-EpsonL3550Driver {
     $ErrorActionPreference = 'Stop'
     $ConfirmPreference = 'None'
@@ -731,8 +975,8 @@ function Install-EpsonL3550Driver {
         return
     }
     $driverInfName = Get-EpsonL3550DriverInfName -Architecture $hostArchitecture
+    $printerEnvironment = Get-EpsonL3550PrinterEnvironment -Architecture $hostArchitecture
 
-    $classDriver = 'Epson ESC/P-R V4 Class Driver'
     $genuineDriver = 'EPSON L3550 Series'
     try {
         $allPrinters = @(Get-Printer -ErrorAction Stop)
@@ -741,13 +985,13 @@ function Install-EpsonL3550Driver {
         return
     }
 
-    $candidates = @($allPrinters | Where-Object { $_.Type -eq 'Local' -and $_.Name -match 'L3550' })
+    $candidates = @(Get-EpsonL3550CandidateQueues -Printers $allPrinters)
     if ($candidates.Count -eq 0) {
         Show-Info -Message "No local Epson L3550 print queue found; nothing to upgrade." -Emoji "⏭"
         return
     }
 
-    $needsUpgrade = @($candidates | Where-Object { $_.DriverName -ne $genuineDriver })
+    $needsUpgrade = $candidates
     if ($needsUpgrade.Count -eq 0) {
         Show-Success -Message "Epson L3550 queue(s) already use the genuine '$genuineDriver' driver."
         return
@@ -755,14 +999,15 @@ function Install-EpsonL3550Driver {
 
     $toUpgrade = @()
     foreach ($queue in $needsUpgrade) {
-        if ($queue.DriverName -eq $classDriver) {
+        $issue = Test-EpsonL3550QueueCompatibility -Queue $queue
+        if (-not $issue) {
             $toUpgrade += $queue
-        } else {
-            Add-StepWarning -Item 'Epson.L3550.Driver' -Status 'manual_action_required' -Message "Queue '$($queue.Name)' uses unexpected driver '$($queue.DriverName)'; leaving it unchanged."
+        } elseif ($queue.Name -match '(?i)L3550') {
+            Add-StepWarning -Item 'Epson.L3550.Driver' -Status 'manual_action_required' -Message "Queue '$($queue.Name)' was not upgraded: $issue. Leaving it unchanged."
         }
     }
     if ($toUpgrade.Count -eq 0) {
-        Show-Info -Message "No Epson L3550 queue on the known class driver to upgrade." -Emoji "⏭"
+        Show-Info -Message "No Epson L3550 queue passed the device and port checks." -Emoji "⏭"
         return
     }
 
@@ -782,13 +1027,13 @@ function Install-EpsonL3550Driver {
         return
     }
 
-    $downloadUrl = 'https://download-center.epson.com/f/module/58d87728-d300-4a1b-b5ae-4034f90a6ca9/L3550_STD_WW_38002_W64.exe'
-    $expectedSize = 68358056
-    $expectedSha = '05516D0491BFCCF67744B716B391A997E84143B5AEDA5EEA72FB9ADC172EAAD0'
+    $downloadUrl = 'https://download-center.epson.com/f/module/2cb76a75-7901-4f0e-87c1-98dca8c787d1/L3550_STD_WW_38005_W64.exe'
+    $expectedSize = 70004648
+    $expectedSha = 'EDAA7E376E498D2AE223F56A3E5B45FDCEA7AC1430BD87BAE54C121D6B096038'
     $work = $null
     try {
         $work = New-ProtectedInstallerDirectory -Prefix 'CiEnvironmentEpsonL3550'
-        $installer = New-ProtectedInstallerFile -Directory $work -Name 'L3550_STD_WW_38002_W64.exe'
+        $installer = New-ProtectedInstallerFile -Directory $work -Name 'L3550_STD_WW_38005_W64.exe'
         $extract = New-ProtectedInstallerDirectory -Parent $work -Prefix 'extract'
 
         Show-Section -Message "Download Epson L3550 driver package" -Emoji "⬇" -Color "Green"
@@ -824,59 +1069,55 @@ function Install-EpsonL3550Driver {
         try { Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop } catch { }
         [IO.Compression.ZipFile]::ExtractToDirectory($installer, $extract)
         Get-ChildItem -LiteralPath $extract -Recurse -Force | ForEach-Object { Set-ProtectedInstallerAcl -Path $_.FullName }
-        $inf = Get-ChildItem -LiteralPath $extract -Recurse -Filter $driverInfName `
-            -ErrorAction SilentlyContinue | Select-Object -First 1
-        if (-not $inf) { throw "Expected driver INF '$driverInfName' not found in the package." }
+        $infMatches = @(Get-ChildItem -LiteralPath $extract -Recurse -Filter $driverInfName `
+            -ErrorAction SilentlyContinue)
+        if ($infMatches.Count -ne 1) {
+            throw "Expected exactly one driver INF '$driverInfName'; found $($infMatches.Count)."
+        }
+        $inf = $infMatches[0]
         Show-Success -Message "Extracted signed INF: $($inf.Name)"
 
-        Show-Section -Message "Install genuine printer driver" -Emoji "⚙" -Color "Green"
-        $pnputil = Get-NativeSystemExecutable -Name 'pnputil.exe'
-        & $pnputil /add-driver "$($inf.FullName)" 2>&1 | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "pnputil /add-driver exited with code $LASTEXITCODE." }
-        try {
-            Add-PrinterDriver -Name $genuineDriver -Confirm:$false -ErrorAction Stop
-        } catch {
-            Show-Warning -Message "Add-PrinterDriver failed ($($_.Exception.Message)); retrying via printui /ia."
-            & (Get-NativeSystemExecutable -Name 'rundll32.exe') `
-                printui.dll,PrintUIEntry /ia /m "$genuineDriver" /f "$($inf.FullName)" /q
-            Start-Sleep -Seconds 3
-            if (-not (Get-PrinterDriver -Name $genuineDriver -ErrorAction SilentlyContinue)) {
-                throw "Driver '$genuineDriver' is still not registered after fallback."
+        $eligibleBeforeStage = @()
+        foreach ($queue in $toUpgrade) {
+            $fresh = Get-EpsonL3550UnchangedQueue -Reference $queue
+            if (-not $fresh) {
+                Add-StepWarning -Item 'Epson.L3550.Driver' -Status 'manual_action_required' -Message "Queue '$($queue.Name)' changed during download; skipping it."
+                continue
+            }
+            $issue = Test-EpsonL3550QueueCompatibility -Queue $fresh
+            if (-not $issue) {
+                $fresh = Get-EpsonL3550UnchangedQueue -Reference $fresh
+                if ($fresh) {
+                    $eligibleBeforeStage += $fresh
+                } else {
+                    Add-StepWarning -Item 'Epson.L3550.Driver' -Status 'manual_action_required' -Message "Queue '$($queue.Name)' changed during the final pre-staging check; skipping it."
+                }
+            } else {
+                Add-StepWarning -Item 'Epson.L3550.Driver' -Status 'manual_action_required' -Message "Queue '$($queue.Name)' no longer passed compatibility checks: $issue"
             }
         }
-        Show-Success -Message "Genuine driver '$genuineDriver' registered."
+        if ($eligibleBeforeStage.Count -eq 0) {
+            Show-Info -Message "No eligible Epson L3550 queue remains; skipping driver staging." -Emoji "⏭"
+            return
+        }
+
+        Show-Section -Message "Install genuine printer driver" -Emoji "⚙" -Color "Green"
+        $registration = Register-EpsonL3550PrinterDriver `
+            -InfPath $inf.FullName `
+            -PrinterEnvironment $printerEnvironment
+        if ($registration -eq 'reboot_required') {
+            Add-StepWarning -Item 'Epson.L3550.Driver' -Status 'manual_action_required' -Message "Epson L3550 driver staging requires a reboot (pnputil exit 3010). Queues were left unchanged."
+            return
+        }
+        Show-Success -Message "Genuine driver '$genuineDriver' registered for '$printerEnvironment'."
 
         Show-Section -Message "Switch printer queue(s) to genuine driver" -Emoji "🔀" -Color "Green"
-        foreach ($queue in $toUpgrade) {
-            try {
-                $fresh = Get-Printer -Name $queue.Name -ErrorAction Stop
-            } catch {
-                Add-StepWarning -Item 'Epson.L3550.Driver' -Message "Queue '$($queue.Name)' is no longer available: $($_.Exception.Message)"
-                continue
-            }
-            if ($fresh.Type -ne 'Local' -or $fresh.DriverName -ne $classDriver) {
-                if ($fresh.Type -eq 'Local' -and $fresh.DriverName -eq $genuineDriver) {
-                    Show-Success -Message "Queue '$($queue.Name)' changed during setup and now uses the genuine driver."
-                } else {
-                    Add-StepWarning -Item 'Epson.L3550.Driver' -Status 'manual_action_required' -Message "Queue '$($queue.Name)' changed since scan (type '$($fresh.Type)', driver '$($fresh.DriverName)'); leaving it unchanged."
-                }
-                continue
-            }
-            $oldDriver = $fresh.DriverName
-            try {
-                Set-Printer -Name $fresh.Name -DriverName $genuineDriver -Confirm:$false -ErrorAction Stop
-                $after = Get-Printer -Name $fresh.Name -ErrorAction Stop
-                if ($after.DriverName -ne $genuineDriver) { throw "post-change check still shows '$($after.DriverName)'." }
-                Show-Success -Message "Queue '$($fresh.Name)': '$oldDriver' -> '$genuineDriver'."
-            } catch {
-                Add-StepWarning -Item 'Epson.L3550.Driver' -Message "Failed to switch '$($fresh.Name)': $($_.Exception.Message). Rolling back to '$oldDriver'."
-                try {
-                    Set-Printer -Name $fresh.Name -DriverName $oldDriver -Confirm:$false -ErrorAction Stop
-                    $rolledBack = Get-Printer -Name $fresh.Name -ErrorAction Stop
-                    if ($rolledBack.DriverName -ne $oldDriver) { throw "rollback verification shows '$($rolledBack.DriverName)'." }
-                } catch {
-                    Add-StepWarning -Item 'Epson.L3550.Driver' -Message "Rollback of '$($fresh.Name)' failed: $($_.Exception.Message)"
-                }
+        foreach ($queue in $eligibleBeforeStage) {
+            $issue = Set-EpsonL3550QueueDriver -Reference $queue
+            if ($issue) {
+                Add-StepWarning -Item 'Epson.L3550.Driver' -Status 'manual_action_required' -Message "Queue '$($queue.Name)' was not switched: $issue"
+            } else {
+                Show-Success -Message "Queue '$($queue.Name)' now uses '$genuineDriver'."
             }
         }
     } catch {
