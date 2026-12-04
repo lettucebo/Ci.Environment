@@ -100,7 +100,7 @@ git diff --check
   ```
   Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
   ```
-- **PRs:** open against `master`; squash-merge (`gh pr merge <n> --squash --delete-branch`).
+- **PRs:** open against `master` and delete the source branch after merge.
 - **Releases** use lightweight tags with **no `v` prefix** (`1.2.0`) — full flow in the CHANGELOG instructions.
 
 ## MCP servers & skills
