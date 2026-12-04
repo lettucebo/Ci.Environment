@@ -16,7 +16,9 @@ function Import-Functions([string]$Path) {
             . ([scriptblock]::Create($statement.Extent.Text))
         }
     }
-    foreach ($name in 'Update-CiProfileFile', 'Update-CiPowerShellProfile', 'Install-HerdrProfileSshGuard', 'New-HerdrHostIssue', 'Write-CiProfileStagingFile') {
+    foreach ($name in 'Update-CiProfileFile', 'Update-CiPowerShellProfile', 'Install-HerdrProfileSshGuard',
+        'New-HerdrHostIssue', 'Write-CiProfileStagingFile', 'Invoke-NativeCommandWithExitCode',
+        'Set-OneDrivePinnedPowerShellModules', 'Add-StepWarning', 'Show-Info', 'Show-Success', 'Show-Warning') {
         if (Test-Path "Function:\$name") { Set-Item "Function:\script:$name" (Get-Item "Function:\$name").ScriptBlock }
     }
 }
@@ -349,6 +351,121 @@ $userHash = @{
         Assert ($LASTEXITCODE -eq 0 -and ($result -join "`n") -ceq "PROFILE-RAN`nCOMMAND-RAN") 'local command still loads profile'
     } finally { $env:SSH_CONNECTION = $oldSsh }
     Write-Output 'PASS standalone legacy conservation, nonfatal write failure and executable SSH guard'
+
+    Assert ([bool](Get-Command Set-OneDrivePinnedPowerShellModules -ErrorAction SilentlyContinue)) `
+        'Step 3 must expose the OneDrive PowerShell module pin helper'
+
+    $pinWork = Join-Path $work 'onedrive-pin-tests'
+    [IO.Directory]::CreateDirectory($pinWork) | Out-Null
+    function New-PinFixture([string]$Name) {
+        $oneDrive = Join-Path $pinWork $Name
+        $modules = Join-Path $oneDrive 'Documents\PowerShell\Modules'
+        [IO.Directory]::CreateDirectory($modules) | Out-Null
+        [pscustomobject]@{ OneDrive = $oneDrive; Modules = $modules }
+    }
+    function Invoke-PinFixture {
+        param([string]$ModulesPath, [string[]]$OneDriveRoots, [int]$ExitCode = 0,
+            [switch]$LeaveNestedUnpinned)
+        $calls = [Collections.Generic.List[object]]::new()
+        $attributes = @{}
+        foreach ($item in @((Get-Item -LiteralPath $ModulesPath -Force)) +
+            @(Get-ChildItem -LiteralPath $ModulesPath -Recurse -Force)) {
+            $attributes[[IO.Path]::GetFullPath($item.FullName)] = [int]$item.Attributes
+        }
+        $runner = {
+            param([string]$Executable, [string[]]$ArgumentList)
+            $target = $ArgumentList[2]
+            $calls.Add([pscustomobject]@{ Target = $target; ArgumentList = @($ArgumentList) })
+            if ($ExitCode -eq 0) {
+                $base = if ($target.EndsWith('\*')) { $target.Substring(0, $target.Length - 2) } else { $target }
+                $recursive = $ArgumentList -contains '/S'
+                foreach ($path in @($attributes.Keys)) {
+                    $matches = $path -eq $base -or ($recursive -and
+                        $path.StartsWith($base + '\', [StringComparison]::OrdinalIgnoreCase))
+                    if ($matches -and (-not $LeaveNestedUnpinned -or $path -eq $base)) {
+                        $attributes[$path] = (([int]$attributes[$path] -bor 0x80000) -band (-bnot 0x100000))
+                    }
+                }
+            }
+            [pscustomobject]@{
+                ExitCode = $ExitCode
+                Output = if ($ExitCode -eq 0) { 'simulated attrib success' } else { "simulated attrib exit $ExitCode" }
+            }
+        }.GetNewClosure()
+        $reader = { param([string]$Path) $attributes[[IO.Path]::GetFullPath($Path)] }.GetNewClosure()
+        $script:StepWarnings = @()
+        & {
+            Set-OneDrivePinnedPowerShellModules -ModulesPath $ModulesPath -OneDriveRoots $OneDriveRoots `
+                -PinRunner $runner -GetAttributes $reader
+        } *> $null
+        [pscustomobject]@{ Calls = $calls; Attributes = $attributes; Warnings = @($script:StepWarnings) }
+    }
+
+    $outside = New-PinFixture 'outside'
+    $sibling = Join-Path ($outside.OneDrive + '2') 'Documents\PowerShell\Modules'
+    [IO.Directory]::CreateDirectory((Join-Path $sibling 'Microsoft.WinGet.Client')) | Out-Null
+    Assert ((Invoke-PinFixture -ModulesPath $sibling -OneDriveRoots @($outside.OneDrive)).Calls.Count -eq 0) `
+        'same-prefix path outside OneDrive root is ignored'
+    $equal = Invoke-PinFixture -ModulesPath $outside.OneDrive -OneDriveRoots @($outside.OneDrive)
+    Assert ($equal.Calls.Count -eq 0) 'OneDrive root itself is not pinned as Modules'
+
+    $modulesJunction = New-PinFixture 'modules-junction'
+    $modulesJunctionTarget = Join-Path $modulesJunction.OneDrive 'real-modules'
+    Remove-Item -LiteralPath $modulesJunction.Modules -Force
+    [IO.Directory]::CreateDirectory((Join-Path $modulesJunctionTarget 'Microsoft.WinGet.Client')) | Out-Null
+    New-Item -ItemType Junction -Path $modulesJunction.Modules -Target $modulesJunctionTarget | Out-Null
+    $junctionRootResult = Invoke-PinFixture -ModulesPath $modulesJunction.Modules `
+        -OneDriveRoots @($modulesJunction.OneDrive)
+    Assert ($junctionRootResult.Calls.Count -eq 0 -and $junctionRootResult.Warnings.Count -gt 0) `
+        'Modules junction cannot pin its target outside OneDrive'
+    Write-Output 'PASS OneDrive pin boundary checks'
+
+    $selective = New-PinFixture 'selective'
+    $client = Join-Path $selective.Modules 'Microsoft.WinGet.Client'
+    $commandNotFound = Join-Path $selective.Modules 'Microsoft.WinGet.CommandNotFound'
+    $az = Join-Path $selective.Modules 'Az'
+    [IO.Directory]::CreateDirectory((Join-Path $client 'nested')) | Out-Null
+    [IO.Directory]::CreateDirectory($commandNotFound) | Out-Null
+    [IO.Directory]::CreateDirectory($az) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $client 'nested\module.dll'), 'fixture')
+    $result = Invoke-PinFixture -ModulesPath $selective.Modules -OneDriveRoots @($selective.OneDrive)
+    Assert ($result.Calls.Count -eq 3) 'two WinGet module roots are pinned without touching Az'
+    Assert (-not ($result.Calls | Where-Object { $_.Target -like "$az*" })) 'Az is not pinned'
+    Assert ($result.Warnings.Count -eq 0) 'successful pin has no warnings'
+    foreach ($path in @($result.Attributes.Keys | Where-Object {
+                $_ -eq $client -or $_.StartsWith($client + '\') -or $_ -eq $commandNotFound
+            })) {
+        Assert ((([int]$result.Attributes[$path]) -band 0x180000) -eq 0x80000) 'WinGet item is pinned'
+    }
+    Write-Output 'PASS only WinGet modules are pinned'
+
+    $junction = New-PinFixture 'junction'
+    $junctionModule = Join-Path $junction.Modules 'Microsoft.WinGet.Client'
+    $junctionTarget = Join-Path $junction.OneDrive 'target'
+    [IO.Directory]::CreateDirectory($junctionModule) | Out-Null
+    [IO.Directory]::CreateDirectory($junctionTarget) | Out-Null
+    New-Item -ItemType Junction -Path (Join-Path $junctionModule 'unsafe') -Target $junctionTarget | Out-Null
+    $junctionResult = Invoke-PinFixture -ModulesPath $junction.Modules -OneDriveRoots @($junction.OneDrive)
+    Assert ($junctionResult.Calls.Count -eq 0 -and $junctionResult.Warnings.Count -gt 0) 'module subtree links are refused'
+    Write-Output 'PASS unsafe module links are refused'
+
+    $failed = New-PinFixture 'failed'
+    [IO.Directory]::CreateDirectory((Join-Path $failed.Modules 'Microsoft.WinGet.Client')) | Out-Null
+    $failedResult = Invoke-PinFixture -ModulesPath $failed.Modules -OneDriveRoots @($failed.OneDrive) -ExitCode 23
+    Assert (@($failedResult.Warnings | Where-Object {
+                $_.message -match 'attrib exited 23' -and $_.message -match 'simulated attrib exit 23'
+            }).Count -gt 0) 'attrib failure and output are reported'
+    Assert (@($failedResult.Warnings | Where-Object { $_.message -match 'not pinned' }).Count -gt 0) 'attrib failure still verifies attributes'
+
+    $notPinned = New-PinFixture 'not-pinned'
+    $notPinnedModule = Join-Path $notPinned.Modules 'Microsoft.WinGet.Client'
+    [IO.Directory]::CreateDirectory((Join-Path $notPinnedModule 'nested')) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $notPinnedModule 'nested\module.dll'), 'fixture')
+    $notPinnedResult = Invoke-PinFixture -ModulesPath $notPinned.Modules -OneDriveRoots @($notPinned.OneDrive) -LeaveNestedUnpinned
+    Assert (@($notPinnedResult.Warnings | Where-Object {
+                $_.message -match 'not pinned' -and $_.message -match 'simulated attrib success'
+            }).Count -gt 0) 'exit 0 still requires every item to be pinned'
+    Write-Output 'PASS pin failures and nested attributes are verified'
 
     if ($RemoteFixture) {
         $fixturePath = (Resolve-Path -LiteralPath $RemoteFixture).Path
