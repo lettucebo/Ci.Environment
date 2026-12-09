@@ -16,13 +16,15 @@ iex (Invoke-RestMethod 'https://raw.githubusercontent.com/lettucebo/Ci.Environme
 
 ## `Install-All.ps1` kickoff 輸入
 
-在**用戶端**電腦，kickoff 只在執行步驟前收集輸入。任一 VPN profile 缺少時，會詢問 VPN server FQDN/IP 與 L2TP/IPsec PSK；在 server 提示直接按 Enter 可沿用既有 `MONEY` 的 server。`MONEY-LAN` 可以使用不同的 server 名稱，不會修改 `MONEY`。接著詢問尚未設定的 `MONEY-PC` 與 `MONEY-LP3` LAN IP，並在有提供 host IP 時詢問 SSH 使用者；可留空略過某台 host。提問沒有 timeout。第一次連線 VPN 時由 Windows 詢問帳密，設定腳本不處理或記錄帳密；其餘步驟無人值守。在 `MONEY-PC` 與 `MONEY-LP3` 上，kickoff 會略過這些 VPN/SSH 用戶端提問。**每台尚未配對的 Windows 主機**會詢問一次 Moshi pairing token（按 Enter 可稍後手動配對）。
+在**用戶端**電腦，kickoff 只在執行步驟前收集輸入。任一 VPN profile 缺少時，會詢問 VPN server FQDN/IP 與 L2TP/IPsec PSK；在 server 提示直接按 Enter 可沿用既有 `MONEY` 的 server。`MONEY-LAN` 可以使用不同的 server 名稱，不會修改 `MONEY`。接著詢問尚未設定的 `MONEY-PC` 與 `MONEY-LP3` LAN IP、有提供 host IP 時詢問 SSH 使用者，以及 `MONEY-LAN` 選用的 Split-DNS 網域後綴（例如 `.example.com`）與 IPv4 DNS 伺服器；可留空略過 host IP 或 Split-DNS。提問沒有 timeout。第一次連線 VPN 時由 Windows 詢問帳密，設定腳本不處理或記錄帳密；其餘步驟無人值守。在 `MONEY-PC` 與 `MONEY-LP3` 上，kickoff 會略過這些 VPN/SSH 用戶端提問。**每台尚未配對的 Windows 主機**會詢問一次 Moshi pairing token（按 Enter 可稍後手動配對）。
 
 ## VPN 與 SSH
 
-建立 `MONEY-LAN` 時，可對用戶端 helper 傳入 `-VpnServer 'vpn.example.com'` 指定獨立的連線端點，或在 server 提示直接按 Enter 沿用既有 `MONEY` 的端點；兩種選擇都不會修改既有 `MONEY` profile。`MONEY-LAN` 是獨立的 L2TP split-tunnel profile，只路由 `192.168.111.0/24`；既有 full-tunnel `MONEY` profile 完全不修改。
+建立 `MONEY-LAN` 時，可對用戶端 helper 傳入 `-VpnServer 'vpn.example.com'` 指定獨立的連線端點，或在 server 提示直接按 Enter 沿用既有 `MONEY` 的端點；兩種選擇都不會修改既有 `MONEY` profile。`MONEY-LAN` 是獨立的 L2TP split-tunnel profile，只路由 `192.168.111.0/24`，並設定 `DisableClassBasedDefaultRoute=1` 與 `IpInterfaceMetric=500`（讓外網 DNS 優先走本地網路介面）；既有 full-tunnel `MONEY` profile 完全不修改。
 
-在 `MONEY-PC`、`MONEY-LP3` 上，步驟 6 會設定由使用者執行、只接受金鑰的 SSH server，使用 port 2222，**只綁家中 LAN 的 IPv4**；單一防火牆規則只在 Private/Domain 網路放行家中 LAN 與 VPN pool（L2TP 為 `10.2.0.0/24`，Synology OpenVPN 預設為 `10.8.0.0/24`）。若 VPN 使用不同網段，重跑 host setup 時用 `-VpnPrefix` 傳入該 CIDR。
+另可傳入 `-SplitDnsSuffix '.example.com' -SplitDnsServer '192.168.111.3'`（或在 `Interactive` 提示時輸入），於 `MONEY-LAN` 建立僅連線期間生效的 Per-VPN NRPT 規則，並強制停用自動觸發（`AutoTiggerCapable=0`、`IsAutoTriggerEnabled=False`）且清空 `TrustedNetwork`。連線期間該後綴查詢會送往家中 DNS，斷線後 NRPT 規則自動移除。更新 phonebook 或 Split-DNS 前請先中斷 `MONEY-LAN`（`Verify` 模式採離線檢查，不提示也不寫檔）。為不影響全通道 `MONEY`，`MONEY-LAN` 維持 `IpNameAssign=1`（Windows 原生 L2TP 仍會接受伺服器下發的 `ms-dns`），若本地 DNS 逾時，Windows Smart Multi-Homed Name Resolution 仍可能 fallback 至 VPN DNS。另請確保家中內網 DNS 區域將 VPN 端點 FQDN（`vpn.example.com`）解析為公網 IP，避免斷線重撥時因快取殘留私網 IP 而無法連線。
+
+在 `MONEY-PC`、`MONEY-LP3` 上，步驟 6 會設定由使用者執行、只接受金鑰的 SSH server，使用 port 2222，**只綁家中 LAN 的 IPv4**，啟用 `ClientAliveInterval 30` 與 `ClientAliveCountMax 3`；單一防火牆規則只在 Private/Domain 網路放行家中 LAN 與 VPN pool（L2TP 為 `10.2.0.0/24`，Synology OpenVPN 預設為 `10.8.0.0/24`）。若 VPN 使用不同網段，重跑 host setup 時用 `-VpnPrefix` 傳入該 CIDR。受管的用戶端 SSH 設定項目會包含 `ServerAliveInterval 15` 與 `ServerAliveCountMax 4`。
 
 設定也會將全機 OpenSSH `DefaultShell` 設為 PowerShell 7，讓 Moshi 能在原生 Windows 偵測 herdr；這也會影響同一台機器上的其他 Windows OpenSSH server。若已有其他 `DefaultShell` 值，腳本不會覆寫，需人工檢查。若此設定新增了該值且需要還原（僅限原先沒有此值的情況），執行 `Remove-ItemProperty HKLM:\SOFTWARE\OpenSSH -Name DefaultShell`。
 
@@ -109,3 +111,10 @@ try { Set-VpnConnection -Name $name -L2tpPsk ([Runtime.InteropServices.Marshal]:
 ```
 
 不要把 `MONEY` 改成 split tunnel：它刻意讓**所有**流量由地端對外 IP 出去。筆電不在家中 LAN 上就不能作為 herdr host。
+
+### Synology `VPNCenter`（Openswan L2TP/IPsec）斷線與 MTU 排解
+
+- **每 ~55 分鐘定時隧道黑洞（`INVALID_PAYLOAD_TYPE` / Commit Flag / `Role=2 RemotePort=0`）**：Synology 內建 Openswan（`pluto`）預設為 `rekey=yes` 與 `keylife=1h`，會在 Windows 連線約 55 分 30 秒時主動發起 Quick Mode Rekey（`17/%any`），與 Windows 的 Commit Flag 衝突並造成約 15 秒封包黑洞。於 `/usr/syno/etc/packages/VPNCenter/l2tp/ipsec.conf` 將設定改為 `rekey=no`、`keylife=8h` 與 `leftprotoport=17/1701`（維持 `ikelifetime=8h`；啟用 `rekey=no` 後 Openswan 會採用 client 提議的生命週期並改排 `EVENT_SA_EXPIRE` 而非 `EVENT_SA_REPLACE`，永遠由 Windows 主導無縫 `Role=1` Rekey）。
+- **WAN PMTU < 1500（如 PPPoE／PMTU 1480）造成低速與高 TCP 重傳**：於 `/usr/syno/etc/packages/VPNCenter/l2tp/options.xl2tpd` 將 `mtu` 與 `mru` 由 `1400` 降為 `1350`，讓封裝後的外層封包小於 1480 bytes（`l2tpd.sh` 會自動重算 `MSS=$((MTU-44)) = 1306`）。
+- **安全重載與 Synology PSK 還原**：更換 `options.xl2tpd` 前務必**先執行** `/var/packages/VPNCenter/target/scripts/l2tpd.sh stop`（否則 `stop` 會以新 MTU 計算 MSS 而無法刪除舊 `--set-mss` iptables 規則）。呼叫 `l2tpd.sh start` 前必須先執行 `/var/packages/VPNCenter/target/bin/synovpnnet restore_psk` 並移除 `/tmp/vpnc_ipsec_ready`，待 `/tmp/vpnc_ipsec_ready` 出現後再立即刪除明文 `/usr/syno/etc/packages/VPNCenter/l2tp/ipsec.secrets`；單獨重啟 `l2tpd.sh` 會讓 `pluto` 找不到 PSK（`no secrets filename matched`）並導致 Windows 回報 `Error 789`。
+- **設定漂移複查**：在 DSM VPN Server UI 按下套用（`libsynovpn.so`）、升級 `VPNCenter` 或透過 Hyper Backup 還原設定，都可能覆寫 `ipsec.conf`（`rekey`、`keylife`、`leftprotoport`）或 `options.xl2tpd`（`mtu`/`mru`）。執行 DSM 或套件異動後請複查上述欄位及 `ipsec auto --status`（確認 `DONTREKEY` 與 `EVENT_SA_EXPIRE`）。

@@ -97,6 +97,8 @@ KbdInteractiveAuthentication no
 PermitEmptyPasswords no
 MaxAuthTries 3
 LoginGraceTime 30
+ClientAliveInterval 30
+ClientAliveCountMax 3
 AllowAgentForwarding no
 Subsystem sftp sftp-server.exe
 LogLevel INFO

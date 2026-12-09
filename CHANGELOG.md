@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `README.md` / `README.zh-TW.md` — document the Windows Herdr probe output, Moshi Hook POC behavior, pairing flow, privacy notice, and removal commands. (#71)
 
 ### Fixed
+- `setup-remote-client.ps1` / `setup-remote-host.ps1` / `REMOTE*.md` — set `IpInterfaceMetric=500` and optional connected-only Per-VPN Split-DNS NRPT (`AutoTiggerCapable=0`, empty `TrustedNetwork`) on `MONEY-LAN` without affecting full-tunnel `MONEY`, add client/host SSH keepalive (`ServerAliveInterval 15` / `ClientAliveInterval 30`), document Synology `VPNCenter` Openswan rekey/MTU/`restore_psk` troubleshooting, and add PowerShell 5.1/7 regression tests in `Tests\RemoteAccess.Tests.ps1`. (#104)
 - `06.REMOTE.ps1` — retry Moshi Hook staging-directory moves on transient Windows file locks without deleting unverified release data; capture UTF-8 bootstrap installer diagnostics while keeping pairing/E2EE child output exit-code-only.
 - `00.PreConfig.ps1` / `01.WinUpdate.ps1` — remove redundant `Install-PackageProvider -Name NuGet` calls that fail under PowerShell 7 even though NuGet is already bundled with the current PackageManagement module.
 - `03.Setup01.ps1` — install Azure Functions Core Tools, Terraform, and NSSM in WinGet machine scope on elevated ARM64 hosts; select Claude's synchronous native MSIX installer; and suppress same-package retries while asynchronous installs, initiated reboots, in-progress installs, or stale uninstall registrations remain unresolved. (#87)
