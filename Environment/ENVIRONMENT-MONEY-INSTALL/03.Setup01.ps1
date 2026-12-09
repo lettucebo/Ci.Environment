@@ -4178,6 +4178,1002 @@ if (Get-AppxPackage -Name "Microsoft.IntelligentTerminal" -ErrorAction SilentlyC
 Show-Section -Message "Remove Microsoft Windows Terminal" -Emoji "🗑️" -Color "Green"
 Remove-MicrosoftWindowsTerminal -DefaultTerminalVerified $intelligentTerminalDefaultSet
 
+function Get-HerdrHomeDirectory {
+    if (-not [string]::IsNullOrWhiteSpace($env:HOME)) {
+        return [IO.Path]::GetFullPath($env:HOME)
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        return [IO.Path]::GetFullPath($env:USERPROFILE)
+    }
+    throw 'Could not resolve the standard user home directory.'
+}
+
+function Get-HerdrConfigDirectory {
+    if (-not [string]::IsNullOrWhiteSpace($env:XDG_CONFIG_HOME)) {
+        return Join-Path ([IO.Path]::GetFullPath($env:XDG_CONFIG_HOME)) 'herdr'
+    }
+    if ([string]::IsNullOrWhiteSpace($env:APPDATA)) {
+        throw 'APPDATA is unavailable and XDG_CONFIG_HOME is not set.'
+    }
+    return Join-Path ([IO.Path]::GetFullPath($env:APPDATA)) 'herdr'
+}
+
+function Get-HerdrAgentDetectionDirectory {
+    return Join-Path (Get-HerdrConfigDirectory) 'agent-detection'
+}
+
+function Get-HerdrApiSocketPath {
+    if (-not [string]::IsNullOrWhiteSpace($env:HERDR_SOCKET_PATH)) {
+        return [IO.Path]::GetFullPath($env:HERDR_SOCKET_PATH)
+    }
+
+    $configDirectory = Get-HerdrConfigDirectory
+    if (-not [string]::IsNullOrWhiteSpace($env:HERDR_SESSION) -and
+        $env:HERDR_SESSION -cne 'default') {
+        if ($env:HERDR_SESSION -match '[\\/:*?"<>|]' -or
+            $env:HERDR_SESSION -in @('.', '..')) {
+            throw "Invalid HERDR_SESSION value: $env:HERDR_SESSION"
+        }
+        return Join-Path $configDirectory "sessions\$env:HERDR_SESSION\herdr.sock"
+    }
+    return Join-Path $configDirectory 'herdr.sock'
+}
+
+function Get-CopilotConfigDirectory {
+    if (-not [string]::IsNullOrWhiteSpace($env:COPILOT_HOME)) {
+        $configured = $env:COPILOT_HOME
+        if ($configured -eq '~') {
+            return Get-HerdrHomeDirectory
+        }
+        if ($configured -match '^~[\\/]') {
+            return Join-Path (Get-HerdrHomeDirectory) $configured.Substring(2)
+        }
+        return [IO.Path]::GetFullPath($configured)
+    }
+    return Join-Path (Get-HerdrHomeDirectory) '.copilot'
+}
+
+function Get-HerdrCopilotManifestMarker {
+    return '# Ci.Environment managed herdr override (herdrdev/herdr#5799, #4329)'
+}
+
+function Get-HerdrCopilotManifestVersion {
+    return '2026.12.04.1'
+}
+
+function Get-HerdrCopilotManifestText {
+    @'
+# Ci.Environment managed herdr override (herdrdev/herdr#5799, #4329)
+id = "copilot"
+version = "2026.12.04.1"
+min_engine_version = 1
+updated_at = "2026-12-04T00:00:00Z"
+aliases = ["github-copilot", "ghcs"]
+
+[[rules]]
+id = "selection_blocker"
+state = "blocked"
+priority = 1200
+region = "bottom_non_empty_lines(24)"
+visible_blocker = true
+regex = ['(?im)^│[ \t]*❯[ \t]*(?:\d+\.[ \t]*)?(?:Yes|No|Accept|Decline|Submit)\b[^\n]*│\r?\n(?:^│[^\n]*│\r?\n)*^╰[─]+╯\s*\z']
+any = [
+  { regex = ['(?im)^│[^\n]*enter (?:to )?(?:select|confirm|submit|accept)[^\n]*·\s*esc (?:to )?cancel[^\n]*│\r?\n(?:^│[^\n]*│\r?\n)*^╰[─]+╯\s*\z'] },
+  { regex = ['(?im)^│[^\n]*enter (?:to )?(?:select|confirm|submit|accept)[^\n]*│\r?\n^│[^\n]*esc (?:to )?cancel[^\n]*│\r?\n(?:^│[^\n]*│\r?\n)*^╰[─]+╯\s*\z'] },
+  { regex = ['(?im)^│[^\n]*esc (?:to )?cancel[^\n]*│\r?\n^│[^\n]*enter (?:to )?(?:select|confirm|submit|accept)[^\n]*│\r?\n(?:^│[^\n]*│\r?\n)*^╰[─]+╯\s*\z'] },
+]
+not = [
+  { contains = ["interactive · manual approval · / commands"] },
+  { contains = ["interactive · manual approval · /…"] },
+]
+
+[[rules]]
+id = "selection_blocker_unframed"
+state = "blocked"
+priority = 1190
+region = "bottom_non_empty_lines(12)"
+visible_blocker = true
+contains = ["do you want to run this command?"]
+line_regex = [
+  '^\s*❯?\s*(?:\d+\.\s+)?(?:Yes|No|Accept|Decline|Submit)\b',
+]
+regex = ['(?mi)^\s*.*enter (?:to )?(?:select|confirm|submit|accept)\s*·\s*esc (?:to )?cancel\s*\z']
+not = [
+  { contains = ["interactive · manual approval · / commands"] },
+  { contains = ["interactive · manual approval · /…"] },
+]
+
+[[rules]]
+id = "tasks_detail_running"
+state = "working"
+priority = 1100
+region = "bottom_non_empty_lines(10)"
+visible_working = true
+regex = ['(?im)^\s*(?:Subagent|Shell command)\b[^\n]*·\s+running\s+\([^\n]*\)\s*\r?\n(?:[^\n]*\r?\n){0,8}^\s*Esc back to tasks[^\n]*\s*\z']
+
+[[rules]]
+id = "tasks_list_running"
+state = "working"
+priority = 1050
+region = "bottom_non_empty_lines(16)"
+visible_working = true
+regex = ['(?im)^╭[─]+╮\r?\n^│\s*Tasks\s*│\r?\n(?:(?:│[^\n]*│)\r?\n)*^│\s*❯?\s*[◎◉●]\s+[^\n]*│\r?\n(?:(?:│[^\n]*│)\r?\n)*^│[^\n]*enter details[^\n]*│\r?\n(?:(?:│[^\n]*│)\r?\n)*^│[^\n]*esc close[^\n]*│\r?\n^╰[─]+╯\s*\z']
+
+[[rules]]
+id = "background_agents_working"
+state = "working"
+priority = 110
+region = "bottom_non_empty_lines(1)"
+visible_working = true
+line_regex = ['^\s*(?:[^○◎◉●\n]*·\s*)*[○◎◉●]\s+Waiting for background agents(?:\s|·|$)']
+
+[[rules]]
+id = "working_interrupt_footer_wrapped"
+state = "working"
+priority = 106
+region = "bottom_non_empty_lines(2)"
+visible_working = true
+regex = ['(?im)^\s*(?:[^○◎◉●\n]*·\s*)*[○◎◉●]\s+(?:Working\b|Executing\b|Running\b|Thinking\b|\S+(?:\s+\S+)+)[^\r\n]*\r?\n\s*(?:·\s*)?(?:(?:\d+(?:\.\d+)? [KMG]?i?B)\s+)?(?:(?:ctrl|cmd)\+c|esc(?:\s+(?:again|esc))?)\s+(?:to\s+)?(?:interrupt|stop agents|clear input|edit prompt|cancel)\b[^\r\n]*\s*\z']
+
+[[rules]]
+id = "working_interrupt_footer"
+state = "working"
+priority = 105
+region = "bottom_non_empty_lines(1)"
+visible_working = true
+line_regex = ['(?i)^\s*(?:[^○◎◉●\n]*·\s*)*[○◎◉●]\s+(?:Cancelling(?:\s|·|$)|(?:Working\b|Executing\b|Running\b|Thinking\b|\S+(?:\s+\S+)+).*?\b(?:(?:ctrl|cmd)\+c|esc(?:\s+(?:again|esc))?)\s+(?:to\s+)?(?:interrupt|stop agents|clear input|edit prompt|cancel)\b)']
+
+[[rules]]
+id = "idle_footer"
+state = "idle"
+priority = 90
+region = "bottom_non_empty_lines(1)"
+visible_idle = true
+line_regex = ['^\s*(?:← open sidebar\s*·\s*)?(?:Interactive|Plan|Autopilot(?:\s+\([^)]*\))?)\s*·\s*[^·\n]+\s*·\s*/\s*(?:commands|comm…|…)(?:\s|$)']
+'@
+}
+
+function New-HerdrCopilotEvent {
+    param(
+        [Parameter(Mandatory)][ValidateSet('success', 'info', 'warning')]
+        [string]$Level,
+        [Parameter(Mandatory)][string]$Item,
+        [Parameter(Mandatory)][string]$Message,
+        [string]$Status = 'ok'
+    )
+    [pscustomobject]@{
+        level   = $Level
+        item    = $Item
+        status  = $Status
+        message = $Message
+    }
+}
+
+function Get-HerdrManagedFileState {
+    param([Parameter(Mandatory)][string]$Path)
+    if (-not [IO.File]::Exists($Path)) {
+        return [pscustomobject]@{ Exists = $false; Managed = $false; FirstLine = $null }
+    }
+
+    $reader = [IO.StreamReader]::new($Path, [Text.UTF8Encoding]::new($false), $true)
+    try {
+        $firstLine = $reader.ReadLine()
+    } finally {
+        $reader.Dispose()
+    }
+    [pscustomobject]@{
+        Exists    = $true
+        Managed   = [string]::Equals(
+            $firstLine,
+            (Get-HerdrCopilotManifestMarker),
+            [StringComparison]::Ordinal
+        )
+        FirstLine = $firstLine
+    }
+}
+
+function Get-HerdrInnermostException {
+    param([Parameter(Mandatory)][Exception]$Exception)
+    $current = $Exception
+    while ($null -ne $current.InnerException) {
+        $current = $current.InnerException
+    }
+    return $current
+}
+
+function Test-HerdrTransientLockException {
+    param([Parameter(Mandatory)][Exception]$Exception)
+    $cause = Get-HerdrInnermostException -Exception $Exception
+    if ($cause -is [ComponentModel.Win32Exception] -and
+        @(5, 32, 33) -contains $cause.NativeErrorCode) {
+        return $true
+    }
+    return @(
+        [int]0x80070005,
+        [int]0x80070020,
+        [int]0x80070021
+    ) -contains [int]$cause.HResult
+}
+
+function Move-HerdrCopilotManifestFile {
+    param(
+        [Parameter(Mandatory)][string]$Source,
+        [Parameter(Mandatory)][string]$Destination,
+        [string]$Backup,
+        [Parameter(Mandatory)][bool]$DestinationExists
+    )
+    if ($DestinationExists) {
+        [IO.File]::Replace($Source, $Destination, $Backup, $false)
+    } else {
+        [IO.File]::Move($Source, $Destination)
+    }
+}
+
+function Install-HerdrCopilotManifestOverride {
+    $manifestDirectory = Get-HerdrAgentDetectionDirectory
+    $manifestPath = Join-Path $manifestDirectory 'copilot.toml'
+    $manifestText = Get-HerdrCopilotManifestText
+    $events = [Collections.Generic.List[object]]::new()
+    $temporaryPath = $null
+    $backupPath = $null
+    $preserveBackup = $false
+
+    try {
+        [IO.Directory]::CreateDirectory($manifestDirectory) | Out-Null
+        $initial = Get-HerdrManagedFileState -Path $manifestPath
+        if ($initial.Exists -and -not $initial.Managed) {
+            $events.Add((New-HerdrCopilotEvent -Level 'warning' -Item 'herdr.copilot-manifest' `
+                -Status 'manual_action_required' `
+                -Message "Preserved the existing unmanaged Herdr Copilot manifest at '$manifestPath'; remove or mark it as Ci.Environment-managed before rerunning Step 3."))
+            return [pscustomobject]@{ Applied = $false; ManifestPath = $manifestPath; Events = @($events) }
+        }
+
+        $temporaryPath = "$manifestPath.$([guid]::NewGuid().ToString('N')).tmp"
+        $backupPath = "$manifestPath.$([guid]::NewGuid().ToString('N')).bak"
+        [IO.File]::WriteAllText($temporaryPath, $manifestText, [Text.UTF8Encoding]::new($false))
+        $retryDelays = @(150, 250, 500, 750, 1000)
+        $attempt = 0
+
+        while ($true) {
+            $current = Get-HerdrManagedFileState -Path $manifestPath
+            if ($current.Exists -and -not $current.Managed) {
+                $events.Add((New-HerdrCopilotEvent -Level 'warning' -Item 'herdr.copilot-manifest' `
+                    -Status 'manual_action_required' `
+                    -Message "The Herdr Copilot manifest changed to an unmanaged file while Step 3 was writing '$manifestPath'; it was preserved without further writes."))
+                return [pscustomobject]@{ Applied = $false; ManifestPath = $manifestPath; Events = @($events) }
+            }
+
+            try {
+                Move-HerdrCopilotManifestFile -Source $temporaryPath -Destination $manifestPath `
+                    -Backup $backupPath -DestinationExists $current.Exists
+                $writtenBytes = [IO.File]::ReadAllBytes($manifestPath)
+                $expectedBytes = [Text.UTF8Encoding]::new($false).GetBytes($manifestText)
+                if (-not [Convert]::ToHexString($writtenBytes).Equals(
+                        [Convert]::ToHexString($expectedBytes),
+                        [StringComparison]::Ordinal
+                    )) {
+                    throw "The written Herdr Copilot manifest did not verify: $manifestPath"
+                }
+
+                if ($current.Exists -and [IO.File]::Exists($backupPath)) {
+                    $backup = Get-HerdrManagedFileState -Path $backupPath
+                    if (-not $backup.Managed) {
+                        $restoreBackupPath = "$manifestPath.$([guid]::NewGuid().ToString('N')).restore.bak"
+                        try {
+                            [IO.File]::Replace(
+                                $backupPath,
+                                $manifestPath,
+                                $restoreBackupPath,
+                                $false
+                            )
+                        } catch {
+                            $preserveBackup = $true
+                            throw "The Herdr Copilot manifest changed to an unmanaged file during replacement. The original content was preserved at '$backupPath' but automatic restoration failed: $($_.Exception.Message)"
+                        }
+                        if ([IO.File]::Exists($restoreBackupPath)) {
+                            $newer = Get-HerdrManagedFileState -Path $restoreBackupPath
+                            if (-not $newer.Managed) {
+                                throw "A second unmanaged edit appeared during restoration and was preserved at '$restoreBackupPath'."
+                            }
+                            [IO.File]::Delete($restoreBackupPath)
+                        }
+                        $events.Add((New-HerdrCopilotEvent -Level 'warning' -Item 'herdr.copilot-manifest' `
+                            -Status 'manual_action_required' `
+                            -Message "The Herdr Copilot manifest changed to an unmanaged file during replacement; the original file was restored and the Step 3 update was not applied."))
+                        return [pscustomobject]@{ Applied = $false; ManifestPath = $manifestPath; Events = @($events) }
+                    }
+                    [IO.File]::Delete($backupPath)
+                }
+
+                $events.Add((New-HerdrCopilotEvent -Level 'success' -Item 'herdr.copilot-manifest' `
+                    -Message "Wrote managed Herdr Copilot state-detection rules to '$manifestPath'."))
+                return [pscustomobject]@{ Applied = $true; ManifestPath = $manifestPath; Events = @($events) }
+            } catch {
+                if (-not (Test-HerdrTransientLockException -Exception $_.Exception) -or
+                    $attempt -ge $retryDelays.Count) {
+                    throw
+                }
+                Start-Sleep -Milliseconds $retryDelays[$attempt]
+                $attempt++
+            }
+        }
+    } catch {
+        $events.Add((New-HerdrCopilotEvent -Level 'warning' -Item 'herdr.copilot-manifest' `
+            -Message "Failed to install the managed Herdr Copilot manifest at '$manifestPath': $($_.Exception.Message)"))
+        return [pscustomobject]@{ Applied = $false; ManifestPath = $manifestPath; Events = @($events) }
+    } finally {
+        if ($temporaryPath -and [IO.File]::Exists($temporaryPath)) {
+            [IO.File]::Delete($temporaryPath)
+        }
+        if (-not $preserveBackup -and $backupPath -and [IO.File]::Exists($backupPath)) {
+            $backupState = Get-HerdrManagedFileState -Path $backupPath
+            if ($backupState.Managed) { [IO.File]::Delete($backupPath) }
+            else { $preserveBackup = $true }
+        }
+    }
+}
+
+function Invoke-HerdrProcess {
+    param(
+        [Parameter(Mandatory)][string]$Executable,
+        [string[]]$ArgumentList = @(),
+        [int]$TimeoutSeconds = 30,
+        [string]$WorkingDirectory = [Environment]::SystemDirectory,
+        [AllowNull()][string]$StandardInputText
+    )
+    $process = $null
+    $clock = [Diagnostics.Stopwatch]::new()
+    try {
+        $clock.Start()
+        $start = [Diagnostics.ProcessStartInfo]::new()
+        $start.FileName = $Executable
+        $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
+        $start.WorkingDirectory = $WorkingDirectory
+        $start.RedirectStandardInput = $true
+        $start.RedirectStandardOutput = $true
+        $start.RedirectStandardError = $true
+        $start.StandardInputEncoding = [Text.UTF8Encoding]::new($false)
+        $start.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
+        $start.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
+        foreach ($argument in $ArgumentList) {
+            $start.ArgumentList.Add([string]$argument)
+        }
+
+        $process = [Diagnostics.Process]::new()
+        $process.StartInfo = $start
+        if (-not $process.Start()) {
+            return [pscustomobject]@{
+                ExitCode = -1
+                StdOut = ''
+                StdErr = "Could not start process '$Executable'."
+            }
+        }
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        if ($null -ne $StandardInputText) {
+            $stdin = $process.StandardInput.WriteAsync($StandardInputText)
+            $remaining = [int][Math]::Max(
+                1,
+                ($TimeoutSeconds * 1000) - $clock.ElapsedMilliseconds
+            )
+            try {
+                if (-not $stdin.Wait($remaining)) {
+                    throw [TimeoutException]::new(
+                        "stdin remained blocked for more than $TimeoutSeconds seconds"
+                    )
+                }
+            } catch {
+                $killFailure = $null
+                try {
+                    $process.Kill($true)
+                    $null = $process.WaitForExit(5000)
+                } catch {
+                    $killFailure = $_.Exception.Message
+                }
+                $message = "Process '$Executable' stdin timed out after $TimeoutSeconds seconds: $($_.Exception.Message)"
+                if ($killFailure) {
+                    $message += " Process-tree termination also failed: $killFailure"
+                }
+                return [pscustomobject]@{
+                    ExitCode = -1
+                    StdOut = ''
+                    StdErr = $message
+                }
+            }
+        }
+        $process.StandardInput.Close()
+        $remaining = [int][Math]::Max(
+            1,
+            ($TimeoutSeconds * 1000) - $clock.ElapsedMilliseconds
+        )
+        if (-not $process.WaitForExit($remaining)) {
+            $killFailure = $null
+            try {
+                $process.Kill($true)
+                $null = $process.WaitForExit(5000)
+            } catch {
+                $killFailure = $_.Exception.Message
+            }
+            $timeoutMessage = "Process '$Executable' timed out after $TimeoutSeconds seconds; backend completion is unknown."
+            if ($killFailure) {
+                $timeoutMessage += " Process-tree termination also failed: $killFailure"
+            }
+            return [pscustomobject]@{
+                ExitCode = -1
+                StdOut = ''
+                StdErr = $timeoutMessage
+            }
+        }
+
+        $remaining = [int][Math]::Max(
+            1,
+            ($TimeoutSeconds * 1000) - $clock.ElapsedMilliseconds
+        )
+        if (-not $stdout.Wait([Math]::Min($remaining, 5000)) -or
+            -not $stderr.Wait([Math]::Min($remaining, 5000))) {
+            return [pscustomobject]@{
+                ExitCode = -1
+                StdOut = ''
+                StdErr = "Process '$Executable' output did not drain within 5 seconds."
+            }
+        }
+        return [pscustomobject]@{
+            ExitCode = $process.ExitCode
+            StdOut = [string]$stdout.Result
+            StdErr = [string]$stderr.Result
+        }
+    } catch {
+        return [pscustomobject]@{
+            ExitCode = -1
+            StdOut = ''
+            StdErr = "Process invocation failed for '$Executable': $($_.Exception.Message)"
+        }
+    } finally {
+        if ($null -ne $process) { $process.Dispose() }
+    }
+}
+
+function Test-HerdrCopilotReloadPayload {
+    param(
+        [Parameter(Mandatory)][string]$Json,
+        [Parameter(Mandatory)][string]$ManifestPath
+    )
+    try {
+        $response = ConvertFrom-Json -InputObject $Json -NoEnumerate -ErrorAction Stop
+    } catch {
+        return [pscustomobject]@{ Valid = $false; Message = "invalid JSON: $($_.Exception.Message)" }
+    }
+    if ($null -ne $response.error) {
+        return [pscustomobject]@{
+            Valid = $false
+            Message = "Herdr returned error $($response.error.code): $($response.error.message)"
+        }
+    }
+    $manifests = @($response.result.manifests)
+    $copilot = @($manifests | Where-Object { $_.agent -ceq 'copilot' })
+    if ($copilot.Count -ne 1) {
+        return [pscustomobject]@{
+            Valid = $false
+            Message = "Herdr reload returned $($copilot.Count) Copilot manifest entries."
+        }
+    }
+    $entry = $copilot[0]
+    $warning = if ($null -ne $entry.PSObject.Properties['warning']) {
+        [string]$entry.warning
+    } else {
+        ''
+    }
+    $expectedSource = [IO.Path]::GetFullPath($ManifestPath)
+    $actualSource = $null
+    try {
+        $actualSource = [IO.Path]::GetFullPath([string]$entry.source)
+    } catch {
+        return [pscustomobject]@{ Valid = $false; Message = "Herdr returned an invalid Copilot manifest source." }
+    }
+    $shadowing = $null
+    if ($null -ne $entry.PSObject.Properties['local_override_shadowing_remote']) {
+        $shadowing = $entry.PSObject.Properties['local_override_shadowing_remote'].Value
+    }
+    if ($entry.source_kind -cne 'local override' -or
+        -not [string]::Equals($actualSource, $expectedSource, [StringComparison]::OrdinalIgnoreCase) -or
+        $entry.active_version -cne (Get-HerdrCopilotManifestVersion) -or
+        $shadowing -isnot [bool] -or
+        -not $shadowing -or
+        -not [string]::IsNullOrWhiteSpace($warning)) {
+        return [pscustomobject]@{
+            Valid = $false
+            Message = "Copilot manifest reload did not verify (source='$($entry.source)', kind='$($entry.source_kind)', version='$($entry.active_version)', shadowing='$($entry.local_override_shadowing_remote)', warning='$warning')."
+        }
+    }
+    return [pscustomobject]@{ Valid = $true; Message = "Herdr loaded Copilot manifest $(Get-HerdrCopilotManifestVersion) from '$expectedSource'." }
+}
+
+function Invoke-HerdrCopilotManifestReload {
+    param(
+        [Parameter(Mandatory)][string]$HerdrExecutable,
+        [Parameter(Mandatory)][string]$ManifestPath,
+        [int]$TimeoutSeconds = 15,
+        [string]$SocketPath
+    )
+    if ([string]::IsNullOrWhiteSpace($SocketPath)) {
+        $SocketPath = Get-HerdrApiSocketPath
+    }
+    if (-not [IO.File]::Exists($SocketPath)) {
+        return @(New-HerdrCopilotEvent -Level 'info' -Item 'herdr.copilot-manifest.reload' `
+            -Message "Herdr session '$SocketPath' is not running; the managed Copilot manifest will load when Herdr starts.")
+    }
+
+    $reload = Invoke-HerdrProcess -Executable $HerdrExecutable `
+        -ArgumentList @('server', 'reload-agent-manifests') -TimeoutSeconds $TimeoutSeconds
+    if ($reload.ExitCode -ne 0) {
+        return @(New-HerdrCopilotEvent -Level 'warning' -Item 'herdr.copilot-manifest.reload' `
+            -Status 'manual_action_required' `
+            -Message "Could not reload Herdr agent manifests (exit $($reload.ExitCode)): $($reload.StdErr) $($reload.StdOut)")
+    }
+
+    $validation = Test-HerdrCopilotReloadPayload -Json $reload.StdOut -ManifestPath $ManifestPath
+    if (-not $validation.Valid) {
+        return @(New-HerdrCopilotEvent -Level 'warning' -Item 'herdr.copilot-manifest.reload' `
+            -Status 'manual_action_required' -Message $validation.Message)
+    }
+    return @(New-HerdrCopilotEvent -Level 'success' -Item 'herdr.copilot-manifest.reload' `
+        -Message $validation.Message)
+}
+
+function Test-HerdrCopilotCliInstalled {
+    param([Parameter(Mandatory)][string]$CopilotConfigDirectory)
+    if (Get-Command copilot -CommandType Application -ErrorAction SilentlyContinue) {
+        return $true
+    }
+    $candidates = @(
+        (Join-Path $env:LOCALAPPDATA 'GitHubCopilotCLI\copilot.exe'),
+        (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Links\copilot.exe')
+    )
+    if ($candidates | Where-Object { [IO.File]::Exists($_) } | Select-Object -First 1) {
+        return $true
+    }
+    return [IO.Directory]::Exists($CopilotConfigDirectory)
+}
+
+function Install-HerdrCopilotIntegration {
+    param([Parameter(Mandatory)][string]$HerdrExecutable)
+    $copilotDirectory = Get-CopilotConfigDirectory
+    if (-not (Test-HerdrCopilotCliInstalled -CopilotConfigDirectory $copilotDirectory)) {
+        return @(New-HerdrCopilotEvent -Level 'warning' -Item 'herdr.copilot-integration' `
+            -Status 'manual_action_required' `
+            -Message 'GitHub Copilot CLI was not found, so the Herdr Copilot integration was not installed.')
+    }
+
+    try {
+        if (-not [IO.Directory]::Exists($copilotDirectory)) {
+            [IO.Directory]::CreateDirectory($copilotDirectory) | Out-Null
+        }
+        $install = Invoke-HerdrProcess -Executable $HerdrExecutable `
+            -ArgumentList @('integration', 'install', 'copilot') -TimeoutSeconds 30
+        if ($install.ExitCode -ne 0) {
+            return @(New-HerdrCopilotEvent -Level 'warning' -Item 'herdr.copilot-integration' `
+                -Message "Herdr Copilot integration install failed with exit $($install.ExitCode): $($install.StdErr) $($install.StdOut)")
+        }
+
+        $status = Invoke-HerdrProcess -Executable $HerdrExecutable `
+            -ArgumentList @('integration', 'status') -TimeoutSeconds 15
+        if ($status.ExitCode -ne 0 -or
+            $status.StdOut -notmatch '(?m)^copilot: current \(v\d+\) ') {
+            return @(New-HerdrCopilotEvent -Level 'warning' -Item 'herdr.copilot-integration' `
+                -Message "Herdr Copilot integration did not verify as current: $($status.StdErr) $($status.StdOut)")
+        }
+        return @(New-HerdrCopilotEvent -Level 'success' -Item 'herdr.copilot-integration' `
+            -Message "Herdr Copilot integration is current in '$copilotDirectory'.")
+    } catch {
+        return @(New-HerdrCopilotEvent -Level 'warning' -Item 'herdr.copilot-integration' `
+            -Message "Failed to install the Herdr Copilot integration: $($_.Exception.Message)")
+    }
+}
+
+function Test-HerdrMediumIntegrity {
+    $whoamiPath = Join-Path ([Environment]::SystemDirectory) 'whoami.exe'
+    if (-not [IO.File]::Exists($whoamiPath)) { return $false }
+    $groups = & $whoamiPath /groups /fo csv /nh 2>$null
+    if ($LASTEXITCODE -ne 0) { return $false }
+    $joined = ($groups -join "`n")
+    return ($joined -match 'S-1-16-8192') -and ($joined -notmatch 'S-1-16-(?:12288|16384)')
+}
+
+function Invoke-HerdrCopilotWorker {
+    param(
+        [Parameter(Mandatory)][string]$ExpectedDesktopSid,
+        [Parameter(Mandatory)][string]$HerdrExecutable
+    )
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+    if ($identity.User.Value -cne $ExpectedDesktopSid -or
+        $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or
+        -not (Test-HerdrMediumIntegrity)) {
+        throw 'The Herdr worker did not run as the expected desktop user at Medium integrity.'
+    }
+
+    $events = [Collections.Generic.List[object]]::new()
+    $manifest = Install-HerdrCopilotManifestOverride
+    foreach ($setupEvent in @($manifest.Events)) { $events.Add($setupEvent) }
+    if ($manifest.Applied) {
+        foreach ($setupEvent in @(Invoke-HerdrCopilotManifestReload `
+                    -HerdrExecutable $HerdrExecutable `
+                    -ManifestPath $manifest.ManifestPath)) {
+            $events.Add($setupEvent)
+        }
+    }
+    foreach ($setupEvent in @(Install-HerdrCopilotIntegration -HerdrExecutable $HerdrExecutable)) {
+        $events.Add($setupEvent)
+    }
+    return [pscustomobject]@{
+        type   = 'herdr-copilot-worker'
+        events = @($events)
+    }
+}
+
+function Get-HerdrCopilotWorkerScript {
+    param(
+        [Parameter(Mandatory)][string]$ExpectedDesktopSid,
+        [Parameter(Mandatory)][string]$HerdrExecutable
+    )
+    $functionNames = @(
+        'Get-HerdrHomeDirectory',
+        'Get-HerdrConfigDirectory',
+        'Get-HerdrAgentDetectionDirectory',
+        'Get-HerdrApiSocketPath',
+        'Get-CopilotConfigDirectory',
+        'Get-HerdrCopilotManifestMarker',
+        'Get-HerdrCopilotManifestVersion',
+        'Get-HerdrCopilotManifestText',
+        'New-HerdrCopilotEvent',
+        'Get-HerdrManagedFileState',
+        'Get-HerdrInnermostException',
+        'Test-HerdrTransientLockException',
+        'Move-HerdrCopilotManifestFile',
+        'Install-HerdrCopilotManifestOverride',
+        'Invoke-HerdrProcess',
+        'Test-HerdrCopilotReloadPayload',
+        'Invoke-HerdrCopilotManifestReload',
+        'Test-HerdrCopilotCliInstalled',
+        'Install-HerdrCopilotIntegration',
+        'Test-HerdrMediumIntegrity',
+        'Invoke-HerdrCopilotWorker'
+    )
+    $definitions = foreach ($name in $functionNames) {
+        $command = Get-Command $name -CommandType Function -ErrorAction Stop
+        "function $name {`n$($command.Definition)`n}"
+    }
+    $payloadJson = @{
+        expectedDesktopSid = $ExpectedDesktopSid
+        herdrExecutable = $HerdrExecutable
+    } | ConvertTo-Json -Compress
+    $payloadBase64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($payloadJson))
+    @"
+`$ErrorActionPreference = 'Stop'
+`$ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new(`$false)
+`$OutputEncoding = [Console]::OutputEncoding
+if (Get-Variable -Name PSStyle -ErrorAction SilentlyContinue) {
+    `$PSStyle.OutputRendering = 'PlainText'
+}
+$($definitions -join "`n`n")
+`$payload = [Text.Encoding]::UTF8.GetString(
+    [Convert]::FromBase64String('$payloadBase64')
+) | ConvertFrom-Json -NoEnumerate
+try {
+    `$result = Invoke-HerdrCopilotWorker ``
+        -ExpectedDesktopSid `$payload.expectedDesktopSid ``
+        -HerdrExecutable `$payload.herdrExecutable
+} catch {
+    `$result = [ordered]@{
+        type = 'herdr-copilot-worker'
+        events = @([ordered]@{
+            level = 'warning'
+            item = 'herdr.copilot'
+            status = 'manual_action_required'
+            message = "Herdr Copilot setup stopped before mutation: `$(`$_.Exception.Message)"
+        })
+    }
+}
+[Console]::Out.Write((`$result | ConvertTo-Json -Depth 10 -Compress))
+"@
+}
+
+function Test-HerdrProtectedPath {
+    param([Parameter(Mandatory)][string]$Path)
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
+        $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+        $trusted = @('S-1-5-32-544', 'S-1-5-18')
+        if (-not $acl.AreAccessRulesProtected -or
+            $trusted -notcontains $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) {
+            return $false
+        }
+        $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+        if ($rules.Count -ne 2) { return $false }
+        foreach ($sid in $trusted) {
+            $matching = @($rules | Where-Object {
+                $_.IdentityReference.Value -eq $sid -and
+                $_.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow -and
+                $_.FileSystemRights -eq [Security.AccessControl.FileSystemRights]::FullControl
+            })
+            if ($matching.Count -ne 1) { return $false }
+        }
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Test-HerdrGsudoCopy {
+    param(
+        [Parameter(Mandatory)][string]$Directory,
+        [Parameter(Mandatory)][string]$Executable
+    )
+    try {
+        if (-not (Test-HerdrProtectedPath -Path $Directory) -or
+            -not (Test-HerdrProtectedPath -Path $Executable)) {
+            return $false
+        }
+        $signature = Get-AuthenticodeSignature -LiteralPath $Executable -ErrorAction Stop
+        $certificate = $signature.SignerCertificate
+        $version = $null
+        $info = (Get-Item -LiteralPath $Executable -ErrorAction Stop).VersionInfo
+        return ($signature.Status -eq 'Valid' -and $null -ne $certificate -and
+            $certificate.GetNameInfo(
+                [Security.Cryptography.X509Certificates.X509NameType]::SimpleName,
+                $false
+            ) -ceq 'Gerardo Grignoli' -and
+            $certificate.Subject -match '(^|,\s*)CN=Gerardo Grignoli(,|$)' -and
+            $certificate.Subject -match '(^|,\s*)O=Gerardo Grignoli(,|$)' -and
+            [version]::TryParse($info.FileVersion, [ref]$version) -and
+            $version -ge [version]'2.6.1')
+    } catch {
+        return $false
+    }
+}
+
+function Remove-HerdrProtectedGsudoCopy {
+    param([object]$Copy)
+    if ($null -eq $Copy -or $Copy -isnot [pscustomobject] -or
+        $Copy.Directory -isnot [string] -or $Copy.Executable -isnot [string]) {
+        return
+    }
+    $root = [Environment]::GetFolderPath('CommonApplicationData')
+    if ((Split-Path $Copy.Directory -Parent) -cne $root -or
+        (Split-Path $Copy.Directory -Leaf) -notmatch '^CiEnvironmentHerdr-[a-f0-9]{32}$' -or
+        $Copy.Executable -cne (Join-Path $Copy.Directory 'gsudo.exe')) {
+        throw 'Refusing unexpected Herdr gsudo staging cleanup path.'
+    }
+    if ([IO.File]::Exists($Copy.Executable)) {
+        [IO.File]::Delete($Copy.Executable)
+    }
+    if ([IO.Directory]::Exists($Copy.Directory)) {
+        [IO.Directory]::Delete($Copy.Directory, $false)
+    }
+}
+
+function New-HerdrProtectedGsudoCopy {
+    $copy = $null
+    try {
+        $programData = [Environment]::GetFolderPath('CommonApplicationData')
+        if ([string]::IsNullOrWhiteSpace($programData) -or
+            $env:ProgramData -cne $programData -or
+            -not [IO.Directory]::Exists($programData) -or
+            ((Get-Item -LiteralPath $programData -Force -ErrorAction Stop).Attributes -band
+                [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Untrusted ProgramData staging root.'
+        }
+
+        $sourceCommand = Get-Command gsudo.exe -CommandType Application -ErrorAction Stop
+        $sourcePath = $sourceCommand.Source
+        if ([string]::IsNullOrWhiteSpace($sourcePath) -or $sourcePath.StartsWith('\\') -or
+            -not [IO.Path]::IsPathRooted($sourcePath)) {
+            throw 'No local gsudo.exe source.'
+        }
+        $source = Get-Item -LiteralPath $sourcePath -Force -ErrorAction Stop
+        if ($source.PSIsContainer -or $source.Name -ine 'gsudo.exe' -or
+            ($source.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Invalid gsudo.exe source.'
+        }
+        $parent = Get-Item -LiteralPath $source.DirectoryName -Force -ErrorAction Stop
+        if ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            if ($parent.Name -ine 'Current' -or @($parent.Target).Count -ne 1) {
+                throw 'Unknown gsudo.exe source redirect.'
+            }
+            $target = [string]$parent.Target
+            if (-not [IO.Path]::IsPathRooted($target)) {
+                $target = Join-Path $parent.Parent.FullName $target
+            }
+            $sourcePath = Join-Path ([IO.Path]::GetFullPath($target)) 'gsudo.exe'
+        }
+        $sourcePath = [IO.Path]::GetFullPath($sourcePath)
+        if ($sourcePath.StartsWith('\\')) { throw 'UNC gsudo.exe source is not allowed.' }
+        $current = $sourcePath
+        while ($current) {
+            if ((Get-Item -LiteralPath $current -Force -ErrorAction Stop).Attributes -band
+                [IO.FileAttributes]::ReparsePoint) {
+                throw "Unexpected gsudo.exe source redirect: $current"
+            }
+            if ($current -eq [IO.Path]::GetPathRoot($current)) { break }
+            $current = Split-Path -Parent $current
+        }
+
+        $directory = New-ProtectedInstallerDirectory -Parent $programData `
+            -Prefix 'CiEnvironmentHerdr'
+        $copy = [pscustomobject]@{
+            Directory  = $directory
+            Executable = (Join-Path $directory 'gsudo.exe')
+        }
+        $file = New-ProtectedInstallerFile -Directory $directory -Name 'gsudo.exe'
+        if ($file -cne $copy.Executable -or
+            -not (Test-HerdrProtectedPath -Path $directory) -or
+            -not (Test-HerdrProtectedPath -Path $file)) {
+            throw 'Unsafe protected gsudo.exe staging path.'
+        }
+        [IO.File]::WriteAllBytes($file, [IO.File]::ReadAllBytes($sourcePath))
+        if (-not (Test-HerdrGsudoCopy -Directory $directory -Executable $file)) {
+            throw 'Protected gsudo.exe publisher, version, signature, or ACL verification failed.'
+        }
+        return $copy
+    } catch {
+        $failure = $_.Exception
+        $cleanupFailure = $null
+        if ($null -ne $copy) {
+            try {
+                Remove-HerdrProtectedGsudoCopy -Copy $copy
+            } catch {
+                $cleanupFailure = $_.Exception
+            }
+        }
+        if ($null -ne $cleanupFailure) {
+            throw "Failed to prepare the protected gsudo staging copy: $($failure.Message) Staging cleanup also failed: $($cleanupFailure.Message)"
+        }
+        throw $failure
+    }
+}
+
+function Get-HerdrInteractiveDesktopSid {
+    param([Parameter(Mandatory)][string]$ExpectedSid)
+    $owners = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($process in @(Get-CimInstance -ClassName Win32_Process -Filter "Name='explorer.exe'" `
+        -ErrorAction Stop)) {
+        $owner = Invoke-CimMethod -InputObject $process -MethodName GetOwnerSid -ErrorAction Stop
+        if (-not [string]::IsNullOrWhiteSpace($owner.Sid)) {
+            $owners.Add($owner.Sid) | Out-Null
+        }
+    }
+    if ($owners.Count -ne 1 -or -not $owners.Contains($ExpectedSid)) {
+        throw "The interactive desktop user SID could not be uniquely verified as '$ExpectedSid'."
+    }
+    return $ExpectedSid
+}
+
+function Get-HerdrTrustedPowerShell7 {
+    $path = Join-Path $PSHOME 'pwsh.exe'
+    $programFiles = [Environment]::GetFolderPath('ProgramFiles')
+    $fullPath = [IO.Path]::GetFullPath($path)
+    $programFilesRoot = [IO.Path]::GetFullPath($programFiles).TrimEnd('\') + '\'
+    if (-not $fullPath.StartsWith($programFilesRoot, [StringComparison]::OrdinalIgnoreCase) -or
+        -not [IO.File]::Exists($fullPath)) {
+        throw "PowerShell 7 was not found under the trusted Program Files root: $fullPath"
+    }
+    $current = $fullPath
+    while ($current) {
+        $item = Get-Item -LiteralPath $current -Force -ErrorAction Stop
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "PowerShell 7 trust path contains a reparse point: $current"
+        }
+        if ($current -eq [IO.Path]::GetPathRoot($current)) { break }
+        $current = Split-Path -Parent $current
+    }
+    $signature = Get-AuthenticodeSignature -LiteralPath $fullPath -ErrorAction Stop
+    if ($signature.Status -ne 'Valid' -or $null -eq $signature.SignerCertificate -or
+        $signature.SignerCertificate.Subject -notmatch 'Microsoft Corporation') {
+        throw "PowerShell 7 signature did not verify: $($signature.Status)"
+    }
+    return $fullPath
+}
+
+function Write-HerdrCopilotSetupResult {
+    param([Parameter(Mandatory)][object]$Result)
+    if ($Result -isnot [pscustomobject] -or $Result.type -cne 'herdr-copilot-worker') {
+        throw 'The Herdr Copilot worker returned an invalid result type.'
+    }
+    $events = @($Result.events)
+    if ($events.Count -eq 0) {
+        throw 'The Herdr Copilot worker returned no events.'
+    }
+    foreach ($setupEvent in $events) {
+        if ($setupEvent -isnot [pscustomobject] -or $setupEvent.level -isnot [string] -or
+            $setupEvent.item -isnot [string] -or $setupEvent.message -isnot [string]) {
+            throw 'The Herdr Copilot worker returned an invalid event.'
+        }
+        switch ($setupEvent.level) {
+            'success' { Show-Success -Message $setupEvent.message }
+            'info' { Show-Info -Message $setupEvent.message -Emoji '🧭' }
+            'warning' {
+                $status = if ([string]::IsNullOrWhiteSpace($setupEvent.status)) {
+                    'failed'
+                } else {
+                    [string]$setupEvent.status
+                }
+                Add-StepWarning -Item $setupEvent.item -Status $status -Message $setupEvent.message
+            }
+            default { throw "The Herdr Copilot worker returned unknown event level '$($setupEvent.level)'." }
+        }
+    }
+}
+
+function Invoke-HerdrCopilotSetupAtMediumIntegrity {
+    param([Parameter(Mandatory)][string]$HerdrExecutable)
+    $copy = $null
+    try {
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+        $currentSid = $identity.User.Value
+        $isAdministrator = $principal.IsInRole(
+            [Security.Principal.WindowsBuiltInRole]::Administrator
+        )
+        $powerShellPath = Get-HerdrTrustedPowerShell7
+        $expectedSid = if ($isAdministrator) {
+            Get-HerdrInteractiveDesktopSid -ExpectedSid $currentSid
+        } else {
+            $currentSid
+        }
+        $workerScript = Get-HerdrCopilotWorkerScript -ExpectedDesktopSid $expectedSid `
+            -HerdrExecutable $HerdrExecutable
+        $workerBase64 = [Convert]::ToBase64String(
+            [Text.Encoding]::UTF8.GetBytes($workerScript)
+        )
+        $workerLoader = @'
+$base64 = [Console]::In.ReadToEnd()
+$decoded = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($base64))
+& ([scriptblock]::Create($decoded))
+'@
+        $encodedLoader = [Convert]::ToBase64String(
+            [Text.Encoding]::Unicode.GetBytes($workerLoader)
+        )
+        $executable = $powerShellPath
+        $arguments = @(
+            '-NoLogo', '-NoProfile', '-NonInteractive', '-OutputFormat', 'Text',
+            '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encodedLoader
+        )
+        if ($isAdministrator) {
+            $copy = New-HerdrProtectedGsudoCopy
+            $executable = $copy.Executable
+            $arguments = @(
+                '--integrity', 'Medium', '--direct', '--loglevel', 'None',
+                $powerShellPath
+            ) + $arguments
+        }
+
+        $worker = Invoke-HerdrProcess -Executable $executable -ArgumentList $arguments `
+            -TimeoutSeconds 60 -StandardInputText $workerBase64
+        if ($worker.ExitCode -ne 0) {
+            throw "Herdr Copilot worker exited $($worker.ExitCode): $($worker.StdErr) $($worker.StdOut)"
+        }
+        try {
+            $result = ConvertFrom-Json -InputObject $worker.StdOut -NoEnumerate -ErrorAction Stop
+        } catch {
+            throw "Herdr Copilot worker did not return one valid JSON document: $($_.Exception.Message)"
+        }
+        Write-HerdrCopilotSetupResult -Result $result
+    } catch {
+        Add-StepWarning -Item 'herdr.copilot' -Status 'manual_action_required' `
+            -Message "Herdr Copilot setup could not run safely as the signed-in desktop user: $($_.Exception.Message)"
+    } finally {
+        if ($null -ne $copy) {
+            try { Remove-HerdrProtectedGsudoCopy -Copy $copy } catch {
+                Add-StepWarning -Item 'herdr.copilot' `
+                    -Message "Could not remove the protected gsudo staging copy: $($_.Exception.Message)"
+            }
+        }
+    }
+}
+
 # herdr (https://herdr.dev) has no WinGet package. The official Windows installer is per-user and
 # verifies its download, but it sets StrictMode / ErrorActionPreference and can `exit 1`. Run it in
 # a child pwsh so a failure cannot abort the rest of Step 3. The auto-title plugin is compiled with
@@ -4258,6 +5254,13 @@ new_cwd = "follow"
     }
 } catch {
     Add-StepWarning -Item 'herdr.config' -Message "Failed to write herdr config.toml: $($_.Exception.Message)"
+}
+
+if ($herdrExe) {
+    Invoke-HerdrCopilotSetupAtMediumIntegrity -HerdrExecutable $herdrExe
+} else {
+    Add-StepWarning -Item 'herdr.copilot' -Status 'manual_action_required' `
+        -Message 'Herdr was not found, so the Copilot state-detection override and integration were not installed.'
 }
 
 if (-not $herdrExe) {

@@ -115,7 +115,7 @@ iex (Invoke-RestMethod 'https://raw.githubusercontent.com/lettucebo/Ci.Environme
 
 ### 步驟 3：核心開發工具
 
-請以提權 PowerShell 7 執行，並確認 WinGet／App Installer 已就緒。先備份既有 Starship 與 herdr 設定，步驟 3 會直接覆寫。它會安裝核心工具鏈（包含 Go、Azure PowerShell `Az`、herdr）、設定 Microsoft Intelligent Terminal 為預設終端、在前置檢查通過後安全移除 Windows Terminal，並更新 WSL／wslc；不安裝 Docker Desktop。Windows on Arm 優先使用原生套件。單獨執行時請先存檔：20 秒後會重開機（`shutdown /a` 可取消）。
+請以提權 PowerShell 7 執行，並確認 WinGet／App Installer 已就緒。先備份既有 Starship 與 herdr 設定，步驟 3 會直接覆寫。它會安裝核心工具鏈（包含 Go、Azure PowerShell `Az`、herdr）、設定 Microsoft Intelligent Terminal 為預設終端、在前置檢查通過後安全移除 Windows Terminal，並更新 WSL／wslc；不安裝 Docker Desktop。步驟 3 也會透過已驗證的同使用者 Medium-integrity bridge 安裝 herdr 的 Copilot CLI integration，並寫入受管的暫時性 `agent-detection\copilot.toml` 覆寫（預設為 `%APPDATA%\herdr\agent-detection`，設定 `XDG_CONFIG_HOME` 時改為 `%XDG_CONFIG_HOME%\herdr\agent-detection`），以處理 [herdrdev/herdr#5799](https://github.com/herdrdev/herdr/issues/5799) 與 [herdrdev/herdr#4329](https://github.com/herdrdev/herdr/issues/4329)。安裝程式會保留非 Ci.Environment 所管理的自訂覆寫，但受管覆寫會遮蔽遠端 Copilot 偵測規則更新；在上游修正前，重跑步驟 3 會重新建立該覆寫。Windows on Arm 優先使用原生套件。單獨執行時請先存檔：20 秒後會重開機（`shutdown /a` 可取消）。
 
 [開啟 `03.Setup01.ps1`](./Environment/ENVIRONMENT-MONEY-INSTALL/03.Setup01.ps1)
 
