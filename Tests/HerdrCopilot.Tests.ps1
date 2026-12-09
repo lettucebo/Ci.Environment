@@ -1,0 +1,687 @@
+$ErrorActionPreference = 'Stop'
+
+$root = Split-Path $PSScriptRoot -Parent
+$installer = Join-Path $root 'Environment\ENVIRONMENT-MONEY-INSTALL\03.Setup01.ps1'
+$tokens = $null
+$parseErrors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile(
+    $installer, [ref]$tokens, [ref]$parseErrors
+)
+if ($parseErrors.Count) { throw "FAIL: parser errors in $installer" }
+
+function Import-InstallerFunction {
+    param([Parameter(Mandatory)][string]$Name)
+    $definition = @($ast.EndBlock.Statements | Where-Object {
+        $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -eq $Name
+    })
+    if ($definition.Count -ne 1) {
+        throw "FAIL: expected one $Name definition"
+    }
+    Set-Item -LiteralPath "Function:script:$Name" `
+        -Value $definition[0].Body.GetScriptBlock()
+}
+
+foreach ($name in @(
+    'Get-HerdrHomeDirectory',
+    'Get-HerdrConfigDirectory',
+    'Get-HerdrAgentDetectionDirectory',
+    'Get-HerdrApiSocketPath',
+    'Get-CopilotConfigDirectory',
+    'Get-HerdrCopilotManifestMarker',
+    'Get-HerdrCopilotManifestVersion',
+    'Get-HerdrCopilotManifestText',
+    'New-HerdrCopilotEvent',
+    'Get-HerdrManagedFileState',
+    'Get-HerdrInnermostException',
+    'Test-HerdrTransientLockException',
+    'Move-HerdrCopilotManifestFile',
+    'Install-HerdrCopilotManifestOverride',
+    'Invoke-HerdrProcess',
+    'Test-HerdrCopilotReloadPayload',
+    'Invoke-HerdrCopilotManifestReload',
+    'Test-HerdrCopilotCliInstalled',
+    'Install-HerdrCopilotIntegration',
+    'Test-HerdrMediumIntegrity',
+    'Invoke-HerdrCopilotWorker',
+    'Get-HerdrCopilotWorkerScript'
+)) {
+    Import-InstallerFunction -Name $name
+}
+
+function Assert {
+    param(
+        $Condition,
+        [Parameter(Mandatory)][string]$Message
+    )
+    if (-not $Condition) { throw "FAIL: $Message" }
+}
+
+function Invoke-Test {
+    param(
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][scriptblock]$Action
+    )
+    & $Action
+    Write-Host "PASS: $Name"
+}
+
+$environmentNames = @(
+    'APPDATA',
+    'LOCALAPPDATA',
+    'HOME',
+    'USERPROFILE',
+    'XDG_CONFIG_HOME',
+    'HERDR_SOCKET_PATH',
+    'HERDR_SESSION',
+    'COPILOT_HOME'
+)
+$originalEnvironment = @{}
+foreach ($name in $environmentNames) {
+    $originalEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+}
+$fixtureRoot = Join-Path $env:TEMP (
+    'CiEnvironment Herdr Copilot Tests-' + [guid]::NewGuid().ToString('N')
+)
+
+try {
+    [IO.Directory]::CreateDirectory($fixtureRoot) | Out-Null
+    $env:APPDATA = Join-Path $fixtureRoot 'AppData\Roaming'
+    $env:LOCALAPPDATA = Join-Path $fixtureRoot 'AppData\Local'
+    $env:HOME = Join-Path $fixtureRoot 'User'
+    $env:USERPROFILE = $env:HOME
+    $env:XDG_CONFIG_HOME = $null
+    $env:HERDR_SOCKET_PATH = $null
+    $env:HERDR_SESSION = $null
+    $env:COPILOT_HOME = $null
+
+    Invoke-Test -Name 'resolve APPDATA and XDG_CONFIG_HOME paths' -Action {
+        Assert ((Get-HerdrConfigDirectory) -ceq (
+            Join-Path $env:APPDATA 'herdr'
+        )) 'APPDATA must provide the default Herdr config directory'
+        $env:XDG_CONFIG_HOME = Join-Path $fixtureRoot 'xdg'
+        Assert ((Get-HerdrAgentDetectionDirectory) -ceq (
+            Join-Path $env:XDG_CONFIG_HOME 'herdr\agent-detection'
+        )) 'XDG_CONFIG_HOME must shadow APPDATA for agent-detection'
+        $env:XDG_CONFIG_HOME = $null
+    }
+
+    Invoke-Test -Name 'resolve Herdr session socket paths' -Action {
+        $defaultSocket = Join-Path $env:APPDATA 'herdr\herdr.sock'
+        Assert ((Get-HerdrApiSocketPath) -ceq $defaultSocket) `
+            'default socket path must use the Herdr config directory'
+        $env:HERDR_SESSION = 'default'
+        Assert ((Get-HerdrApiSocketPath) -ceq $defaultSocket) `
+            'named default session must still use the root socket'
+        $env:HERDR_SESSION = 'review'
+        Assert ((Get-HerdrApiSocketPath) -ceq (
+            Join-Path $env:APPDATA 'herdr\sessions\review\herdr.sock'
+        )) 'named sessions must use sessions\<name>\herdr.sock'
+        $explicit = Join-Path $fixtureRoot 'explicit\herdr.sock'
+        $env:HERDR_SOCKET_PATH = $explicit
+        Assert ((Get-HerdrApiSocketPath) -ceq $explicit) `
+            'HERDR_SOCKET_PATH must take precedence'
+        $env:HERDR_SOCKET_PATH = $null
+        $env:HERDR_SESSION = $null
+    }
+
+    Invoke-Test -Name 'resolve COPILOT_HOME with tilde expansion' -Action {
+        Assert ((Get-CopilotConfigDirectory) -ceq (
+            Join-Path $env:HOME '.copilot'
+        )) 'Copilot must default to HOME\.copilot'
+        $env:COPILOT_HOME = '~\custom-copilot'
+        Assert ((Get-CopilotConfigDirectory) -ceq (
+            Join-Path $env:HOME 'custom-copilot'
+        )) 'COPILOT_HOME must expand a leading tilde'
+        $env:COPILOT_HOME = $null
+    }
+
+    Invoke-Test -Name 'write and atomically update managed manifest' -Action {
+        $result = Install-HerdrCopilotManifestOverride
+        Assert $result.Applied 'first managed manifest write must succeed'
+        $path = $result.ManifestPath
+        $bytes = [IO.File]::ReadAllBytes($path)
+        Assert (
+            $bytes.Length -lt 3 -or
+            $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF
+        ) 'managed manifest must not contain a UTF-8 BOM'
+        $text = [IO.File]::ReadAllText(
+            $path, [Text.UTF8Encoding]::new($false)
+        )
+        Assert $text.StartsWith((Get-HerdrCopilotManifestMarker)) `
+            'managed manifest first line marker is missing'
+        foreach ($rule in @(
+            'selection_blocker',
+            'selection_blocker_unframed',
+            'tasks_detail_running',
+            'tasks_list_running',
+            'background_agents_working',
+            'working_interrupt_footer_wrapped',
+            'working_interrupt_footer',
+            'idle_footer'
+        )) {
+            Assert $text.Contains("id = `"$rule`"") "manifest is missing $rule"
+        }
+        $second = Install-HerdrCopilotManifestOverride
+        Assert $second.Applied 'managed manifest replacement must succeed'
+        Assert (@(Get-ChildItem (Split-Path $path -Parent) -Filter '*.bak').Count -eq 0) `
+            'managed replacement must remove its backup'
+    }
+
+    Invoke-Test -Name 'preserve unmanaged manifest even when marker appears later' -Action {
+        $path = Join-Path (Get-HerdrAgentDetectionDirectory) 'copilot.toml'
+        $unmanaged = @(
+            '# user-owned manifest',
+            (Get-HerdrCopilotManifestMarker),
+            'id = "copilot"'
+        ) -join "`n"
+        [IO.File]::WriteAllText(
+            $path, $unmanaged, [Text.UTF8Encoding]::new($false)
+        )
+        $result = Install-HerdrCopilotManifestOverride
+        Assert (-not $result.Applied) 'unmanaged manifest must not be replaced'
+        Assert ($result.Events[0].status -ceq 'manual_action_required') `
+            'unmanaged manifest preservation must require manual action'
+        Assert (
+            [IO.File]::ReadAllText($path, [Text.UTF8Encoding]::new($false)) -ceq $unmanaged
+        ) 'unmanaged manifest content changed'
+    }
+
+    Invoke-Test -Name 'use ordinal ownership marker comparison' -Action {
+        $path = Join-Path (Get-HerdrAgentDetectionDirectory) 'copilot.toml'
+        $spoofed = (Get-HerdrCopilotManifestMarker) + [char]0x200B
+        [IO.File]::WriteAllText(
+            $path, "$spoofed`nid = `"copilot`"",
+            [Text.UTF8Encoding]::new($false)
+        )
+        $state = Get-HerdrManagedFileState -Path $path
+        Assert (-not $state.Managed) `
+            'zero-width characters must not make an unmanaged marker appear managed'
+    }
+
+    Invoke-Test -Name 'retry only recognized transient Windows locks' -Action {
+        $path = Join-Path (Get-HerdrAgentDetectionDirectory) 'copilot.toml'
+        [IO.File]::WriteAllText(
+            $path, (Get-HerdrCopilotManifestText),
+            [Text.UTF8Encoding]::new($false)
+        )
+        $script:OriginalMoveHerdrManifest = ${function:Move-HerdrCopilotManifestFile}
+        $script:HerdrMoveCalls = 0
+        function Move-HerdrCopilotManifestFile {
+            param(
+                [string]$Source,
+                [string]$Destination,
+                [string]$Backup,
+                [bool]$DestinationExists
+            )
+            $script:HerdrMoveCalls++
+            if ($script:HerdrMoveCalls -eq 1) {
+                throw [IO.IOException]::new(
+                    'simulated sharing violation',
+                    [ComponentModel.Win32Exception]::new(32)
+                )
+            }
+            & $script:OriginalMoveHerdrManifest -Source $Source `
+                -Destination $Destination -Backup $Backup `
+                -DestinationExists $DestinationExists
+        }
+        try {
+            $result = Install-HerdrCopilotManifestOverride
+            Assert $result.Applied 'transient lock fixture must recover'
+            Assert ($script:HerdrMoveCalls -eq 2) `
+                'transient lock fixture must retry exactly once'
+        } finally {
+            Set-Item -LiteralPath Function:Move-HerdrCopilotManifestFile `
+                -Value $script:OriginalMoveHerdrManifest
+        }
+    }
+
+    Invoke-Test -Name 'do not retry non-lock manifest failures' -Action {
+        $script:OriginalMoveHerdrManifest = ${function:Move-HerdrCopilotManifestFile}
+        $script:HerdrMoveCalls = 0
+        function Move-HerdrCopilotManifestFile {
+            param(
+                [string]$Source,
+                [string]$Destination,
+                [string]$Backup,
+                [bool]$DestinationExists
+            )
+            $script:HerdrMoveCalls++
+            throw [IO.IOException]::new(
+                'simulated missing destination',
+                [ComponentModel.Win32Exception]::new(2)
+            )
+        }
+        try {
+            $result = Install-HerdrCopilotManifestOverride
+            Assert (-not $result.Applied) 'non-lock failure must not be reported as applied'
+            Assert ($script:HerdrMoveCalls -eq 1) `
+                'non-lock manifest failure must not retry'
+        } finally {
+            Set-Item -LiteralPath Function:Move-HerdrCopilotManifestFile `
+                -Value $script:OriginalMoveHerdrManifest
+        }
+    }
+
+    Invoke-Test -Name 'recheck ownership after a locked-write race' -Action {
+        $path = Join-Path (Get-HerdrAgentDetectionDirectory) 'copilot.toml'
+        [IO.File]::WriteAllText(
+            $path, (Get-HerdrCopilotManifestText),
+            [Text.UTF8Encoding]::new($false)
+        )
+        $custom = '# custom file written during retry'
+        $script:OriginalMoveHerdrManifest = ${function:Move-HerdrCopilotManifestFile}
+        $script:HerdrMoveCalls = 0
+        function Move-HerdrCopilotManifestFile {
+            param(
+                [string]$Source,
+                [string]$Destination,
+                [string]$Backup,
+                [bool]$DestinationExists
+            )
+            $script:HerdrMoveCalls++
+            [IO.File]::WriteAllText(
+                $Destination, $script:ExpectedRaceContent,
+                [Text.UTF8Encoding]::new($false)
+            )
+            throw [IO.IOException]::new(
+                'simulated sharing violation',
+                [ComponentModel.Win32Exception]::new(32)
+            )
+        }
+        $script:ExpectedRaceContent = $custom
+        try {
+            $result = Install-HerdrCopilotManifestOverride
+            Assert (-not $result.Applied) 'ownership race must not be applied'
+            Assert ($script:HerdrMoveCalls -eq 1) `
+                'ownership must be rechecked before a retry'
+            Assert (
+                [IO.File]::ReadAllText(
+                    $path, [Text.UTF8Encoding]::new($false)
+                ) -ceq $custom
+            ) 'ownership race overwrote the concurrent custom file'
+        } finally {
+            Set-Item -LiteralPath Function:Move-HerdrCopilotManifestFile `
+                -Value $script:OriginalMoveHerdrManifest
+        }
+    }
+
+    Invoke-Test -Name 'restore an unmanaged file displaced by the final replace race' -Action {
+        $path = Join-Path (Get-HerdrAgentDetectionDirectory) 'copilot.toml'
+        $managed = Get-HerdrCopilotManifestText
+        $custom = '# custom file that appeared at the final ownership boundary'
+        [IO.File]::WriteAllText(
+            $path, $managed,
+            [Text.UTF8Encoding]::new($false)
+        )
+        $script:OriginalMoveHerdrManifest = ${function:Move-HerdrCopilotManifestFile}
+        function Move-HerdrCopilotManifestFile {
+            param(
+                [string]$Source,
+                [string]$Destination,
+                [string]$Backup,
+                [bool]$DestinationExists
+            )
+            [IO.File]::WriteAllText(
+                $Destination, $script:FinalRaceContent,
+                [Text.UTF8Encoding]::new($false)
+            )
+            [IO.File]::Replace($Source, $Destination, $Backup, $false)
+        }
+        $script:FinalRaceContent = $custom
+        try {
+            $result = Install-HerdrCopilotManifestOverride
+            Assert (-not $result.Applied) 'final replace race must not be reported as applied'
+            Assert (
+                [IO.File]::ReadAllText(
+                    $path, [Text.UTF8Encoding]::new($false)
+                ) -ceq $custom
+            ) 'final replace race did not restore the concurrent unmanaged file'
+            Assert (@(
+                Get-ChildItem -LiteralPath (Split-Path $path -Parent) `
+                    -Filter '*.restore.bak'
+            ).Count -eq 0) 'successful race restoration must not leave a managed restore backup'
+        } finally {
+            Set-Item -LiteralPath Function:Move-HerdrCopilotManifestFile `
+                -Value $script:OriginalMoveHerdrManifest
+        }
+    }
+
+    Invoke-Test -Name 'preserve UTF-8 through redirected child process' -Action {
+        $payloadScript = @'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+[Console]::Out.Write('中文與 emoji 🐑')
+'@
+        $payload = [Convert]::ToBase64String(
+            [Text.Encoding]::Unicode.GetBytes($payloadScript)
+        )
+        $result = Invoke-HerdrProcess -Executable (Join-Path $PSHOME 'pwsh.exe') `
+            -ArgumentList @(
+                '-NoLogo', '-NoProfile', '-NonInteractive',
+                '-EncodedCommand', $payload
+            ) -TimeoutSeconds 10
+        Assert ($result.ExitCode -eq 0) `
+            "UTF-8 process fixture failed: $($result.StdErr)"
+        Assert ($result.StdOut -ceq '中文與 emoji 🐑') `
+            'redirected stdout corrupted UTF-8 text'
+    }
+
+    Invoke-Test -Name 'run a base64 worker through stdin without a long command line' -Action {
+        $workerScript = @'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+[Console]::Out.Write('STDIN_JSON_WORKER')
+'@
+        $workerBase64 = [Convert]::ToBase64String(
+            [Text.Encoding]::UTF8.GetBytes($workerScript)
+        )
+        $loader = @'
+$base64 = [Console]::In.ReadToEnd()
+$decoded = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($base64))
+& ([scriptblock]::Create($decoded))
+'@
+        $encodedLoader = [Convert]::ToBase64String(
+            [Text.Encoding]::Unicode.GetBytes($loader)
+        )
+        $result = Invoke-HerdrProcess -Executable (Join-Path $PSHOME 'pwsh.exe') `
+            -ArgumentList @(
+                '-NoLogo', '-NoProfile', '-NonInteractive', '-OutputFormat', 'Text',
+                '-EncodedCommand', $encodedLoader
+            ) -StandardInputText $workerBase64 -TimeoutSeconds 10
+        Assert ($result.ExitCode -eq 0) "stdin worker failed: $($result.StdErr)"
+        Assert ($result.StdOut -ceq 'STDIN_JSON_WORKER') `
+            'stdin worker output did not round-trip'
+    }
+
+    Invoke-Test -Name 'terminate a process when stdin cannot be consumed' -Action {
+        $blockedCommand = [Convert]::ToBase64String(
+            [Text.Encoding]::Unicode.GetBytes('Start-Sleep -Seconds 30')
+        )
+        $started = [Diagnostics.Stopwatch]::StartNew()
+        $result = Invoke-HerdrProcess -Executable (Join-Path $PSHOME 'pwsh.exe') `
+            -ArgumentList @(
+                '-NoLogo', '-NoProfile', '-NonInteractive',
+                '-EncodedCommand', $blockedCommand
+            ) -StandardInputText ('x' * 524288) -TimeoutSeconds 1
+        $started.Stop()
+        Assert ($result.ExitCode -eq -1) `
+            'blocked stdin must fail instead of waiting for child exit'
+        Assert ($started.Elapsed -lt [TimeSpan]::FromSeconds(5)) `
+            'blocked stdin exceeded the bounded timeout'
+        Assert ($result.StdErr -like '*stdin timed out*') `
+            'blocked stdin failure must report the timed-out write'
+    }
+
+    Invoke-Test -Name 'validate omitted and explicit warning reload payloads' -Action {
+        $path = Join-Path $fixtureRoot 'herdr\agent-detection\copilot.toml'
+        $success = [ordered]@{
+            result = @{
+                manifests = @(@{
+                    agent = 'copilot'
+                    source = $path
+                    source_kind = 'local override'
+                    active_version = (Get-HerdrCopilotManifestVersion)
+                    local_override_shadowing_remote = $true
+                })
+            }
+        } | ConvertTo-Json -Depth 10 -Compress
+        Assert (Test-HerdrCopilotReloadPayload -Json $success -ManifestPath $path).Valid `
+            'Herdr 0.9.5 omitted warning field must be accepted'
+        $warning = [ordered]@{
+            result = @{
+                manifests = @(@{
+                    agent = 'copilot'
+                    source = $path
+                    source_kind = 'local override'
+                    active_version = (Get-HerdrCopilotManifestVersion)
+                    local_override_shadowing_remote = $true
+                    warning = 'override did not compile; remote fallback active'
+                })
+            }
+        } | ConvertTo-Json -Depth 10 -Compress
+        Assert (-not (Test-HerdrCopilotReloadPayload `
+            -Json $warning -ManifestPath $path).Valid) `
+            'exit-zero reload fallback warning must be rejected'
+        $invalidShadowingValues = [object[]]::new(3)
+        $invalidShadowingValues[0] = 'false'
+        $invalidShadowingValues[1] = 1
+        $invalidShadowingValues[2] = [object[]]@($true)
+        foreach ($falseValue in $invalidShadowingValues) {
+            $untyped = [ordered]@{
+                result = @{
+                    manifests = @(@{
+                        agent = 'copilot'
+                        source = $path
+                        source_kind = 'local override'
+                        active_version = (Get-HerdrCopilotManifestVersion)
+                        local_override_shadowing_remote = $falseValue
+                    })
+                }
+            } | ConvertTo-Json -Depth 10 -Compress
+            Assert (-not (Test-HerdrCopilotReloadPayload `
+                -Json $untyped -ManifestPath $path).Valid) `
+                "non-Boolean shadowing value '$falseValue' must be rejected"
+        }
+    }
+
+    Invoke-Test -Name 'skip integration when Copilot CLI is absent' -Action {
+        $script:OriginalCopilotProbe = ${function:Test-HerdrCopilotCliInstalled}
+        function Test-HerdrCopilotCliInstalled {
+            param([string]$CopilotConfigDirectory)
+            return $false
+        }
+        $copilotHome = Join-Path $fixtureRoot 'missing-copilot-home'
+        $env:COPILOT_HOME = $copilotHome
+        try {
+            $events = @(Install-HerdrCopilotIntegration `
+                -HerdrExecutable 'C:\fixture\herdr.exe')
+            Assert ($events.Count -eq 1 -and
+                $events[0].status -ceq 'manual_action_required') `
+                'missing Copilot CLI must require manual action'
+            Assert (-not [IO.Directory]::Exists($copilotHome)) `
+                'missing Copilot CLI must not create an orphan config directory'
+        } finally {
+            Set-Item -LiteralPath Function:Test-HerdrCopilotCliInstalled `
+                -Value $script:OriginalCopilotProbe
+            $env:COPILOT_HOME = $null
+        }
+    }
+
+    Invoke-Test -Name 'install integration for a Copilot cold start and verify status' -Action {
+        $script:OriginalCopilotProbe = ${function:Test-HerdrCopilotCliInstalled}
+        $script:OriginalHerdrProcess = ${function:Invoke-HerdrProcess}
+        $script:HerdrArguments = [Collections.Generic.List[string]]::new()
+        function Test-HerdrCopilotCliInstalled {
+            param([string]$CopilotConfigDirectory)
+            return $true
+        }
+        function Invoke-HerdrProcess {
+            param(
+                [string]$Executable,
+                [string[]]$ArgumentList,
+                [int]$TimeoutSeconds,
+                [string]$WorkingDirectory,
+                [string]$StandardInputText
+            )
+            $script:HerdrArguments.Add(($ArgumentList -join ' '))
+            if ($ArgumentList -contains 'install') {
+                return [pscustomobject]@{
+                    ExitCode = 0
+                    StdOut = 'installed'
+                    StdErr = ''
+                }
+            }
+            return [pscustomobject]@{
+                ExitCode = 0
+                StdOut = "copilot: current (v4) ($fixtureRoot\copilot)"
+                StdErr = ''
+            }
+        }
+        $copilotHome = Join-Path $fixtureRoot 'cold-start-copilot-home'
+        $env:COPILOT_HOME = $copilotHome
+        try {
+            $events = @(Install-HerdrCopilotIntegration `
+                -HerdrExecutable 'C:\fixture\herdr.exe')
+            Assert ([IO.Directory]::Exists($copilotHome)) `
+                'cold-start integration must create the Copilot config directory'
+            Assert ($script:HerdrArguments.Contains('integration install copilot')) `
+                'cold-start integration must install Copilot hooks'
+            Assert ($script:HerdrArguments.Contains('integration status')) `
+                'cold-start integration must verify status'
+            Assert ($events.Count -eq 1 -and $events[0].level -ceq 'success') `
+                'verified integration must report success'
+        } finally {
+            Set-Item -LiteralPath Function:Test-HerdrCopilotCliInstalled `
+                -Value $script:OriginalCopilotProbe
+            Set-Item -LiteralPath Function:Invoke-HerdrProcess `
+                -Value $script:OriginalHerdrProcess
+            $env:COPILOT_HOME = $null
+        }
+    }
+
+    Invoke-Test -Name 'worker emits data-only script definitions' -Action {
+        $script = Get-HerdrCopilotWorkerScript `
+            -ExpectedDesktopSid 'S-1-5-21-fixture' `
+            -HerdrExecutable 'C:\fixture\herdr.exe'
+        Assert (-not $script.Contains('Write-Host')) `
+            'worker script must not contaminate stdout with Write-Host'
+        Assert (-not $script.Contains('Show-Success')) `
+            'worker script must not call parent Show-* helpers'
+        Assert (-not $script.Contains('Add-StepWarning')) `
+            'worker script must not call parent Add-StepWarning'
+        Assert $script.Contains('ConvertTo-Json -Depth 10 -Compress') `
+            'worker script must emit one structured JSON result'
+    }
+
+    Invoke-Test -Name 'classify final Copilot frames with a real Herdr server' -Action {
+        $herdrCommand = Get-Command herdr -CommandType Application -ErrorAction SilentlyContinue
+        if (-not $herdrCommand) {
+            Write-Host 'SKIP: herdr is not installed for manifest-engine fixtures'
+            return
+        }
+
+        $engineRoot = Join-Path $fixtureRoot 'manifest-engine'
+        $env:XDG_CONFIG_HOME = Join-Path $engineRoot 'config'
+        $env:HERDR_SOCKET_PATH = Join-Path $engineRoot 'herdr.sock'
+        $env:HERDR_SESSION = $null
+        $manifest = Install-HerdrCopilotManifestOverride
+        Assert $manifest.Applied 'isolated Herdr fixture manifest was not installed'
+
+        $server = $null
+        $stdout = $null
+        $stderr = $null
+        try {
+            $start = [Diagnostics.ProcessStartInfo]::new()
+            $start.FileName = $herdrCommand.Source
+            $start.UseShellExecute = $false
+            $start.CreateNoWindow = $true
+            $start.WorkingDirectory = $root
+            $start.RedirectStandardOutput = $true
+            $start.RedirectStandardError = $true
+            $start.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
+            $start.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
+            $start.ArgumentList.Add('server')
+            $start.Environment['XDG_CONFIG_HOME'] = $env:XDG_CONFIG_HOME
+            $start.Environment['HERDR_SOCKET_PATH'] = $env:HERDR_SOCKET_PATH
+            [void]$start.Environment.Remove('HERDR_SESSION')
+            $server = [Diagnostics.Process]::new()
+            $server.StartInfo = $start
+            Assert ($server.Start()) 'isolated Herdr server did not start'
+            $stdout = $server.StandardOutput.ReadToEndAsync()
+            $stderr = $server.StandardError.ReadToEndAsync()
+
+            $deadline = (Get-Date).AddSeconds(15)
+            while (-not [IO.File]::Exists($env:HERDR_SOCKET_PATH)) {
+                if ($server.HasExited) {
+                    $server.WaitForExit()
+                    throw "isolated Herdr server exited $($server.ExitCode): $($stderr.Result)"
+                }
+                if ((Get-Date) -ge $deadline) {
+                    throw "isolated Herdr socket was not ready: $env:HERDR_SOCKET_PATH"
+                }
+                Start-Sleep -Milliseconds 100
+            }
+
+            $frames = [ordered]@{
+                'active-wrapped' = @(
+                    " ◉ Working ·`n   2.2 KiB ctrl+c interrupt",
+                    'working', 'working_interrupt_footer_wrapped'
+                )
+                'permission-wrapped' = @(
+                    "╭────────╮`n│ Do you want to run this command? │`n│ ❯ 1. Yes │`n│ ↑/↓ navigate · enter select │`n│ · esc cancel │`n╰────────╯",
+                    'blocked', 'selection_blocker'
+                )
+                'permission-unframed' = @(
+                    "Do you want to run this command?`n❯ 1. Yes`n↑/↓ navigate · enter select · esc cancel",
+                    'blocked', 'selection_blocker_unframed'
+                )
+                'stale-permission-before-tasks' = @(
+                    "╭────────╮`n│ Do you want to run this command? │`n│ ❯ 1. Yes │`n│ enter select │`n│ esc cancel │`n╰────────╯`n╭────────────────╮`n│ Tasks │`n│ Subagents │`n│  No subagents │`n│ Shell Commands │`n│  No shell commands │`n│ esc close │`n╰────────────────╯",
+                    'idle', ''
+                )
+                'tasks-list-running' = @(
+                    "╭────────────────╮`n│ Tasks │`n│ Subagents │`n│ ❯ ◉ task [background]… model │`n│ Shell Commands │`n│  No shell commands │`n│ enter details │`n│ esc close │`n╰────────────────╯",
+                    'working', 'tasks_list_running'
+                )
+                'tasks-list-idle' = @(
+                    "╭────────────────╮`n│ Tasks │`n│ Subagents │`n│ ❯ ○ task [background]… model │`n│ Shell Commands │`n│  No shell commands │`n│ enter details │`n│ esc close │`n╰────────────────╯",
+                    'idle', ''
+                )
+                'tasks-detail-running' = @(
+                    "Subagent general-purpose · running (22s)`nModel: gpt-6.1-sol`n╻▄▄▄▄`n┃ Message this subagent...`n╹▀▀▀▀`nEsc back to tasks · ctrl+o expand tools",
+                    'working', 'tasks_detail_running'
+                )
+                'tasks-detail-idle' = @(
+                    "Subagent general-purpose · idle (28s)`nModel: gpt-6.1-sol`n╻▄▄▄▄`n┃ Message this subagent (idle -- will wake it)...`n╹▀▀▀▀`nEsc back to tasks · ctrl+o expand tools",
+                    'idle', ''
+                )
+            }
+            foreach ($frameName in $frames.Keys) {
+                $framePath = Join-Path $engineRoot "$frameName.txt"
+                [IO.File]::WriteAllText(
+                    $framePath,
+                    [string]$frames[$frameName][0],
+                    [Text.UTF8Encoding]::new($false)
+                )
+                $json = & ($herdrCommand.Source) agent explain --file $framePath `
+                    --agent copilot --json
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Herdr explain failed for $frameName with exit $LASTEXITCODE"
+                }
+                $explain = $json | ConvertFrom-Json -NoEnumerate
+                $rule = [string]$explain.matched_rule.id
+                Assert (
+                    $explain.state -ceq [string]$frames[$frameName][1] -and
+                    $rule -ceq [string]$frames[$frameName][2]
+                ) "$frameName classified as $($explain.state)/$rule"
+            }
+        } finally {
+            if ($null -ne $server -and -not $server.HasExited) {
+                & ($herdrCommand.Source) server stop 2>$null | Out-Null
+                if (-not $server.WaitForExit(10000)) {
+                    $server.Kill($true)
+                    $server.WaitForExit(5000)
+                }
+            }
+            if ($null -ne $stdout) {
+                $null = $stdout.Wait(1000)
+            }
+            if ($null -ne $stderr) {
+                $null = $stderr.Wait(1000)
+            }
+            if ($null -ne $server) { $server.Dispose() }
+        }
+    }
+} finally {
+    foreach ($name in $environmentNames) {
+        $value = $originalEnvironment[$name]
+        if ($null -eq $value) {
+            Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
+        } else {
+            Set-Item -LiteralPath "Env:$name" -Value $value
+        }
+    }
+    if ([IO.Directory]::Exists($fixtureRoot)) {
+        [IO.Directory]::Delete($fixtureRoot, $true)
+    }
+}
+
+Write-Host 'PASS: Herdr Copilot test suite'
