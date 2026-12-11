@@ -4238,14 +4238,14 @@ function Get-HerdrCopilotManifestMarker {
 }
 
 function Get-HerdrCopilotManifestVersion {
-    return '2026.12.11.1'
+    return '2026.12.11.2'
 }
 
 function Get-HerdrCopilotManifestText {
-    @'
+    $manifest = @'
 # Ci.Environment managed herdr override (herdrdev/herdr#5799, #4329)
 id = "copilot"
-version = "2026.12.11.1"
+version = "2026.12.11.2"
 min_engine_version = 1
 updated_at = "2026-12-11T00:00:00Z"
 aliases = ["github-copilot", "ghcs"]
@@ -4254,9 +4254,9 @@ aliases = ["github-copilot", "ghcs"]
 id = "selection_blocker"
 state = "blocked"
 priority = 1200
-region = "bottom_non_empty_lines(24)"
+region = "whole_recent"
 visible_blocker = true
-regex = ['(?im)^│[ \t]*❯[ \t]*(?:\d+\.[ \t]*)?(?:Yes|No|Accept|Decline|Submit)\b[^\n]*│\r?\n(?:^│[^\n]*│\r?\n)*^╰[─]+╯\s*\z']
+regex = ['(?im)^╭[─]+╮[ \t]*\r?\n^│[ \t]*[^\r\n│]*\?[ \t]*│[ \t]*\r?\n(?:^│[^\r\n]*│[ \t]*\r?\n)*^│[ \t]*❯[ \t]*(?:\d+\.[ \t]*)?(?:Yes|No|Accept|Decline|Submit)\b[^\r\n]*│[ \t]*\r?\n(?:^│[^\r\n]*│[ \t]*\r?\n)*^╰[─]+╯\s*\z']
 any = [
   { regex = ['(?im)^│[^\n]*enter (?:to )?(?:select|confirm|submit|accept)[^\n]*·\s*esc (?:to )?cancel[^\n]*│\r?\n(?:^│[^\n]*│\r?\n)*^╰[─]+╯\s*\z'] },
   { regex = ['(?im)^│[^\n]*enter (?:to )?(?:select|confirm|submit|accept)[^\n]*│\r?\n^│[^\n]*esc (?:to )?cancel[^\n]*│\r?\n(?:^│[^\n]*│\r?\n)*^╰[─]+╯\s*\z'] },
@@ -4267,33 +4267,30 @@ any = [
 id = "selection_blocker_unframed"
 state = "blocked"
 priority = 1190
-region = "bottom_non_empty_lines(12)"
+region = "whole_recent"
 visible_blocker = true
-contains = ["do you want to run this command?"]
-line_regex = [
-  '^\s*❯?\s*(?:\d+\.\s+)?(?:Yes|No|Accept|Decline|Submit)\b',
+regex = [
+  '(?im)^[^\r\n]*do you want to run this command\?[^\r\n]*(?:\r?\n(?:[^\S\r\n]*\r?\n)*[^\S\r\n]*\S[^\r\n]*){0,11}(?:\r?\n[^\S\r\n]*)*\r?\z',
+  '(?im)^[^\S\r\n]*❯?[^\S\r\n]*(?:\d+\.[^\S\r\n]+)?(?:Yes|No|Accept|Decline|Submit)\b[^\r\n]*(?:\r?\n(?:[^\S\r\n]*\r?\n)*[^\S\r\n]*\S[^\r\n]*){0,11}(?:\r?\n[^\S\r\n]*)*\r?\z',
+  '(?mi)^\s*.*enter (?:to )?(?:select|confirm|submit|accept)\s*·\s*esc (?:to )?cancel\s*\z',
 ]
-regex = ['(?mi)^\s*.*enter (?:to )?(?:select|confirm|submit|accept)\s*·\s*esc (?:to )?cancel\s*\z']
 
 [[rules]]
 id = "tasks_detail_running"
 state = "working"
 priority = 1100
-region = "bottom_non_empty_lines(32)"
+region = "whole_recent"
 visible_working = true
 any = [
-  { regex = ['(?im)^[ \t]*Subagent\b[^\r\n]*·[ \t]*running(?:[ \t]*\([^\r\n)]*\))?[^\r\n]*\r?\n(?:[^\r\n]*\r?\n){0,12}^[ \t]*Esc[ \t]+(?:back[ \t]+to[ \t]+tasks|clear)\b[^\r\n]*\s*\z'] },
+  { regex = ['(?im)^[ \t]*Subagent\b[^\r\n]*·[ \t]*running(?:[ \t]*\([^\r\n)]*\))?[^\r\n]*\r?\n(?:[ \t]*Model:[^\r\n]*\r?\n)?(?:[ \t]*\r?\n)*^╻[^\r\n]*\r?\n(?:^┃[^\r\n]*\r?\n)*^╹[^\r\n]*\r?\n(?:[ \t]*\r?\n)*^[ \t]*Esc[ \t]+(?:back[ \t]+to[ \t]+tasks|clear)\b[^\r\n]*\s*\z'] },
   { regex = ['(?im)^╭[─]+╮\r?\n^│[ \t]*Shell Details[ \t]*│\r?\n(?:^│[ \t]*(?:─+[ \t]*)?│\r?\n){0,2}^│[ \t]*Status:[ \t]*[◎◉●\u2801-\u28ff][ \t]*Running(?:[ \t]*\([^\r\n)]*\))?[^\r\n]*│\r?\n(?:^│[^\r\n]*│\r?\n)*^╰[─]+╯\s*\z'] },
-]
-not = [
-  { regex = ['(?im)^[ \t]*(?:← open sidebar[ \t]*·[ \t]*)?(?:Interactive|Plan|Autopilot(?:[ \t]+\([^)]*\))?)[ \t]*·[ \t]*[^·\r\n]+[ \t]*·[ \t]*/[ \t]*(?:commands|comm…|…)[^\r\n]*\s*\z'] },
 ]
 
 [[rules]]
 id = "tasks_detail_idle"
 state = "idle"
 priority = 1110
-region = "bottom_non_empty_lines(16)"
+region = "whole_recent"
 visible_idle = true
 any = [
   { regex = ['(?im)^[ \t]*Subagent\b[^\r\n]*·[ \t]*(?:idle|completed|finished)(?:[ \t]*\([^\r\n)]*\))?[^\r\n]*\r?\n(?:[ \t]*Model:[^\r\n]*\r?\n)?(?:[ \t]*\r?\n)*^╻[^\r\n]*\r?\n(?:^┃[^\r\n]*\r?\n)*^╹[^\r\n]*\r?\n(?:[ \t]*\r?\n)*^[ \t]*Esc[ \t]+(?:back[ \t]+to[ \t]+tasks|clear)\b[^\r\n]*\s*\z'] },
@@ -4304,84 +4301,62 @@ any = [
 id = "tasks_list_running"
 state = "working"
 priority = 1050
-region = "bottom_non_empty_lines(24)"
+region = "whole_recent"
 visible_working = true
 regex = ['(?im)^╭[─]+╮\r?\n^│[ \t]*Tasks[ \t]*│\r?\n(?:^│[^\r\n]*│\r?\n)*^│[ \t]*❯?[ \t]*[◎◉●\u2801-\u28ff][ \t]+[^\r\n]*│\r?\n(?:^│[^\r\n]*│\r?\n)*^╰[─]+╯\s*\z']
 
 [[rules]]
-id = "background_agents_working"
-state = "working"
-priority = 110
-region = "bottom_non_empty_lines(14)"
-visible_working = true
-regex = ['(?im)^[ \t]*(?:[^○◎◉●\u2801-\u28ff\r\n]*·[ \t]*)*[○◎◉●\u2801-\u28ff][ \t]+Waiting for background agents(?:[ \t]|·|$)[^\r\n]*(?:\r?\n[^\r\n]*){0,13}\z']
-not = [
-  { regex = ['(?im)^╭[─]+╮\r?\n^│[ \t]*Tasks[ \t]*│\r?\n(?:^│[^\r\n]*│\r?\n)*^╰[─]+╯\s*\z'] },
-  { regex = ['(?im)^[ \t]*(?:[^○◎◉●\u2801-\u28ff\r\n]*·[ \t]*)*[○◎◉●\u2801-\u28ff][ \t]+(?:Cancelling\b|Waiting for background agents\b|\S[^\r\n]*?(?:(?:ctrl|cmd)\+c|esc(?:[ \t]+(?:again|esc))?)[ \t]+(?:to[ \t]+)?(?:interrupt|stop[ \t]+agents|clear[ \t]+input|edit[ \t]+prompt|cancel)\b)[^\r\n]*(?:\r?\n[^\r\n]*){0,12}^[ \t]*(?:← open sidebar[ \t]*·[ \t]*)?(?:Interactive|Plan|Autopilot(?:[ \t]+\([^)]*\))?)[ \t]*·[ \t]*[^·\r\n]+[ \t]*·[ \t]*/[ \t]*(?:commands|comm…|…)[^\r\n]*(?:\r?\n[^\r\n]*){0,12}\z'] },
-  { regex = ['(?im)^[ \t]*(?:[^○◎◉●\u2801-\u28ff\r\n]*·[ \t]*)*[○◎◉●\u2801-\u28ff][ \t]+\S[^\r\n]*\r?\n[ \t]*(?:·[ \t]*)?(?:(?:\d+(?:\.\d+)?[ \t]+[KMG]?i?B)[ \t]+)?(?:(?:ctrl|cmd)\+c|esc(?:[ \t]+(?:again|esc))?)[ \t]+(?:to[ \t]+)?(?:interrupt|stop[ \t]+agents|clear[ \t]+input|edit[ \t]+prompt|cancel)\b[^\r\n]*(?:\r?\n[^\r\n]*){0,11}^[ \t]*(?:← open sidebar[ \t]*·[ \t]*)?(?:Interactive|Plan|Autopilot(?:[ \t]+\([^)]*\))?)[ \t]*·[ \t]*[^·\r\n]+[ \t]*·[ \t]*/[ \t]*(?:commands|comm…|…)[^\r\n]*(?:\r?\n[^\r\n]*){0,12}\z'] },
-  { regex = ['(?im)^[ \t]*Subagent\b[^\r\n]*·[ \t]*(?:idle|completed|finished)(?:[ \t]*\([^\r\n)]*\))?[^\r\n]*\r?\n(?:[^\r\n]*\r?\n){0,12}^[ \t]*Esc[ \t]+(?:back[ \t]+to[ \t]+tasks|clear)\b[^\r\n]*\s*\z'] },
-  { regex = ['(?im)^╭[─]+╮\r?\n^│[ \t]*Shell Details[ \t]*│\r?\n(?:^│[ \t]*(?:─+[ \t]*)?│\r?\n){0,2}^│[ \t]*Status:[ \t]*(?:○[ \t]*)?(?:Idle|Completed|Finished)\b[^\r\n]*│\r?\n(?:^│[^\r\n]*│\r?\n)*^╰[─]+╯\s*\z'] },
-]
-
-[[rules]]
-id = "working_interrupt_footer_after_idle"
-state = "working"
-priority = 108
-region = "bottom_non_empty_lines(14)"
-visible_working = true
-any = [
-  { regex = ['(?im)^[ \t]*(?:← open sidebar[ \t]*·[ \t]*)?(?:Interactive|Plan|Autopilot(?:[ \t]+\([^)]*\))?)[ \t]*·[ \t]*[^·\r\n]+[ \t]*·[ \t]*/[ \t]*(?:commands|comm…|…)[^\r\n]*\r?\n(?:[^\r\n]*\r?\n){0,11}^[ \t]*(?:[^○◎◉●\u2801-\u28ff\r\n]*·[ \t]*)*[○◎◉●\u2801-\u28ff][ \t]+(?:Cancelling\b|Waiting for background agents\b|\S[^\r\n]*?(?:(?:ctrl|cmd)\+c|esc(?:[ \t]+(?:again|esc))?)[ \t]+(?:to[ \t]+)?(?:interrupt|stop[ \t]+agents|clear[ \t]+input|edit[ \t]+prompt|cancel)\b)[^\r\n]*(?:\r?\n[^\r\n]*){0,11}\z'] },
-  { regex = ['(?im)^[ \t]*(?:← open sidebar[ \t]*·[ \t]*)?(?:Interactive|Plan|Autopilot(?:[ \t]+\([^)]*\))?)[ \t]*·[ \t]*[^·\r\n]+[ \t]*·[ \t]*/[ \t]*(?:commands|comm…|…)[^\r\n]*\r?\n(?:[^\r\n]*\r?\n){0,10}^[ \t]*(?:[^○◎◉●\u2801-\u28ff\r\n]*·[ \t]*)*[○◎◉●\u2801-\u28ff][ \t]+\S[^\r\n]*\r?\n[ \t]*(?:·[ \t]*)?(?:(?:\d+(?:\.\d+)?[ \t]+[KMG]?i?B)[ \t]+)?(?:(?:ctrl|cmd)\+c|esc(?:[ \t]+(?:again|esc))?)[ \t]+(?:to[ \t]+)?(?:interrupt|stop[ \t]+agents|clear[ \t]+input|edit[ \t]+prompt|cancel)\b[^\r\n]*(?:\r?\n[^\r\n]*){0,10}\z'] },
-]
-not = [
-  { regex = ['(?im)^╭[─]+╮\r?\n^│[ \t]*Tasks[ \t]*│\r?\n(?:^│[^\r\n]*│\r?\n)*^╰[─]+╯\s*\z'] },
-  { regex = ['(?im)^[ \t]*Subagent\b[^\r\n]*·[ \t]*(?:idle|completed|finished)(?:[ \t]*\([^\r\n)]*\))?[^\r\n]*\r?\n(?:[^\r\n]*\r?\n){0,12}^[ \t]*Esc[ \t]+(?:back[ \t]+to[ \t]+tasks|clear)\b[^\r\n]*\s*\z'] },
-  { regex = ['(?im)^╭[─]+╮\r?\n^│[ \t]*Shell Details[ \t]*│\r?\n(?:^│[ \t]*(?:─+[ \t]*)?│\r?\n){0,2}^│[ \t]*Status:[ \t]*(?:○[ \t]*)?(?:Idle|Completed|Finished)\b[^\r\n]*│\r?\n(?:^│[^\r\n]*│\r?\n)*^╰[─]+╯\s*\z'] },
-  { regex = ['(?im)^[^\r\n]*/[ \t]*(?:commands|comm…|…)[^\r\n]*\r?\n(?:[^\r\n]*\r?\n){0,4}^[ \t]*[^\r\n]*[○◎◉●\u2801-\u28ff][ \t]+[^\r\n]*(?:(?:ctrl|cmd)\+c|esc(?:[ \t]+(?:again|esc))?)[ \t]+(?:to[ \t]+)?(?:interrupt|stop[ \t]+agents|clear[ \t]+input|edit[ \t]+prompt|cancel)\b[^\r\n]*\r?\n(?:[^\r\n]*\r?\n){0,4}^[^\r\n]*/[ \t]*(?:commands|comm…|…)[^\r\n]*(?:\r?\n[^\r\n]*){0,4}\z'] },
-  { regex = ['(?im)^[^\r\n]*/[ \t]*(?:commands|comm…|…)[^\r\n]*\r?\n(?:[^\r\n]*\r?\n){0,3}^[ \t]*[^\r\n]*[○◎◉●\u2801-\u28ff][ \t]+\S[^\r\n]*\r?\n[ \t]*(?:(?:ctrl|cmd)\+c|esc(?:[ \t]+(?:again|esc))?)[ \t]+(?:to[ \t]+)?(?:interrupt|stop[ \t]+agents|clear[ \t]+input|edit[ \t]+prompt|cancel)\b[^\r\n]*\r?\n(?:[^\r\n]*\r?\n){0,3}^[^\r\n]*/[ \t]*(?:commands|comm…|…)[^\r\n]*(?:\r?\n[^\r\n]*){0,4}\z'] },
-]
-
-[[rules]]
-id = "working_interrupt_footer_wrapped"
-state = "working"
-priority = 106
-region = "bottom_non_empty_lines(14)"
-visible_working = true
-regex = ['(?im)^[ \t]*(?:[^○◎◉●\u2801-\u28ff\r\n]*·[ \t]*)*[○◎◉●\u2801-\u28ff][ \t]+\S[^\r\n]*\r?\n[ \t]*(?:·[ \t]*)?(?:(?:\d+(?:\.\d+)?[ \t]+[KMG]?i?B)[ \t]+)?(?:(?:ctrl|cmd)\+c|esc(?:[ \t]+(?:again|esc))?)[ \t]+(?:to[ \t]+)?(?:interrupt|stop[ \t]+agents|clear[ \t]+input|edit[ \t]+prompt|cancel)\b[^\r\n]*(?:\r?\n[^\r\n]*){0,12}\z']
-not = [
-  { regex = ['(?im)^╭[─]+╮\r?\n^│[ \t]*Tasks[ \t]*│\r?\n(?:^│[^\r\n]*│\r?\n)*^╰[─]+╯\s*\z'] },
-  { regex = ['(?im)^[ \t]*(?:[^○◎◉●\u2801-\u28ff\r\n]*·[ \t]*)*[○◎◉●\u2801-\u28ff][ \t]+(?:Cancelling\b|Waiting for background agents\b|\S[^\r\n]*?(?:(?:ctrl|cmd)\+c|esc(?:[ \t]+(?:again|esc))?)[ \t]+(?:to[ \t]+)?(?:interrupt|stop[ \t]+agents|clear[ \t]+input|edit[ \t]+prompt|cancel)\b)[^\r\n]*(?:\r?\n[^\r\n]*){0,12}^[ \t]*(?:← open sidebar[ \t]*·[ \t]*)?(?:Interactive|Plan|Autopilot(?:[ \t]+\([^)]*\))?)[ \t]*·[ \t]*[^·\r\n]+[ \t]*·[ \t]*/[ \t]*(?:commands|comm…|…)[^\r\n]*(?:\r?\n[^\r\n]*){0,12}\z'] },
-  { regex = ['(?im)^[ \t]*(?:[^○◎◉●\u2801-\u28ff\r\n]*·[ \t]*)*[○◎◉●\u2801-\u28ff][ \t]+\S[^\r\n]*\r?\n[ \t]*(?:·[ \t]*)?(?:(?:\d+(?:\.\d+)?[ \t]+[KMG]?i?B)[ \t]+)?(?:(?:ctrl|cmd)\+c|esc(?:[ \t]+(?:again|esc))?)[ \t]+(?:to[ \t]+)?(?:interrupt|stop[ \t]+agents|clear[ \t]+input|edit[ \t]+prompt|cancel)\b[^\r\n]*(?:\r?\n[^\r\n]*){0,11}^[ \t]*(?:← open sidebar[ \t]*·[ \t]*)?(?:Interactive|Plan|Autopilot(?:[ \t]+\([^)]*\))?)[ \t]*·[ \t]*[^·\r\n]+[ \t]*·[ \t]*/[ \t]*(?:commands|comm…|…)[^\r\n]*(?:\r?\n[^\r\n]*){0,12}\z'] },
-  { regex = ['(?im)^[ \t]*Subagent\b[^\r\n]*·[ \t]*(?:idle|completed|finished)(?:[ \t]*\([^\r\n)]*\))?[^\r\n]*\r?\n(?:[^\r\n]*\r?\n){0,12}^[ \t]*Esc[ \t]+(?:back[ \t]+to[ \t]+tasks|clear)\b[^\r\n]*\s*\z'] },
-  { regex = ['(?im)^╭[─]+╮\r?\n^│[ \t]*Shell Details[ \t]*│\r?\n(?:^│[ \t]*(?:─+[ \t]*)?│\r?\n){0,2}^│[ \t]*Status:[ \t]*(?:○[ \t]*)?(?:Idle|Completed|Finished)\b[^\r\n]*│\r?\n(?:^│[^\r\n]*│\r?\n)*^╰[─]+╯\s*\z'] },
-]
-
-[[rules]]
-id = "working_interrupt_footer"
-state = "working"
-priority = 105
-region = "bottom_non_empty_lines(14)"
-visible_working = true
-any = [
-  { regex = ['(?im)^[ \t]*(?:[^○◎◉●\u2801-\u28ff\r\n]*·[ \t]*)*[○◎◉●\u2801-\u28ff][ \t]+Cancelling\b[^\r\n]*(?:\r?\n[^\r\n]*){0,13}\z'] },
-  { regex = ['(?im)^[ \t]*(?:[^○◎◉●\u2801-\u28ff\r\n]*·[ \t]*)*[○◎◉●\u2801-\u28ff][ \t]+\S[^\r\n]*?(?:(?:ctrl|cmd)\+c|esc(?:[ \t]+(?:again|esc))?)[ \t]+(?:to[ \t]+)?(?:interrupt|stop[ \t]+agents|clear[ \t]+input|edit[ \t]+prompt|cancel)\b[^\r\n]*(?:\r?\n[^\r\n]*){0,13}\z'] },
-]
-not = [
-  { regex = ['(?im)^╭[─]+╮\r?\n^│[ \t]*Tasks[ \t]*│\r?\n(?:^│[^\r\n]*│\r?\n)*^╰[─]+╯\s*\z'] },
-  { regex = ['(?im)^[ \t]*(?:[^○◎◉●\u2801-\u28ff\r\n]*·[ \t]*)*[○◎◉●\u2801-\u28ff][ \t]+(?:Cancelling\b|Waiting for background agents\b|\S[^\r\n]*?(?:(?:ctrl|cmd)\+c|esc(?:[ \t]+(?:again|esc))?)[ \t]+(?:to[ \t]+)?(?:interrupt|stop[ \t]+agents|clear[ \t]+input|edit[ \t]+prompt|cancel)\b)[^\r\n]*(?:\r?\n[^\r\n]*){0,12}^[ \t]*(?:← open sidebar[ \t]*·[ \t]*)?(?:Interactive|Plan|Autopilot(?:[ \t]+\([^)]*\))?)[ \t]*·[ \t]*[^·\r\n]+[ \t]*·[ \t]*/[ \t]*(?:commands|comm…|…)[^\r\n]*(?:\r?\n[^\r\n]*){0,12}\z'] },
-  { regex = ['(?im)^[ \t]*(?:[^○◎◉●\u2801-\u28ff\r\n]*·[ \t]*)*[○◎◉●\u2801-\u28ff][ \t]+\S[^\r\n]*\r?\n[ \t]*(?:·[ \t]*)?(?:(?:\d+(?:\.\d+)?[ \t]+[KMG]?i?B)[ \t]+)?(?:(?:ctrl|cmd)\+c|esc(?:[ \t]+(?:again|esc))?)[ \t]+(?:to[ \t]+)?(?:interrupt|stop[ \t]+agents|clear[ \t]+input|edit[ \t]+prompt|cancel)\b[^\r\n]*(?:\r?\n[^\r\n]*){0,11}^[ \t]*(?:← open sidebar[ \t]*·[ \t]*)?(?:Interactive|Plan|Autopilot(?:[ \t]+\([^)]*\))?)[ \t]*·[ \t]*[^·\r\n]+[ \t]*·[ \t]*/[ \t]*(?:commands|comm…|…)[^\r\n]*(?:\r?\n[^\r\n]*){0,12}\z'] },
-  { regex = ['(?im)^[ \t]*Subagent\b[^\r\n]*·[ \t]*(?:idle|completed|finished)(?:[ \t]*\([^\r\n)]*\))?[^\r\n]*\r?\n(?:[^\r\n]*\r?\n){0,12}^[ \t]*Esc[ \t]+(?:back[ \t]+to[ \t]+tasks|clear)\b[^\r\n]*\s*\z'] },
-  { regex = ['(?im)^╭[─]+╮\r?\n^│[ \t]*Shell Details[ \t]*│\r?\n(?:^│[ \t]*(?:─+[ \t]*)?│\r?\n){0,2}^│[ \t]*Status:[ \t]*(?:○[ \t]*)?(?:Idle|Completed|Finished)\b[^\r\n]*│\r?\n(?:^│[^\r\n]*│\r?\n)*^╰[─]+╯\s*\z'] },
-]
-
-[[rules]]
-id = "idle_footer"
+id = "tasks_list_idle"
 state = "idle"
-priority = 90
-region = "bottom_non_empty_lines(14)"
+priority = 1040
+region = "whole_recent"
 visible_idle = true
-regex = ['(?im)^[ \t]*(?:← open sidebar[ \t]*·[ \t]*)?(?:Interactive|Plan|Autopilot(?:[ \t]+\([^)]*\))?)[ \t]*·[ \t]*[^·\r\n]+[ \t]*·[ \t]*/[ \t]*(?:commands|comm…|…)[^\r\n]*(?:\r?\n[^\r\n]*){0,13}\z']
+regex = ['(?im)^╭[─]+╮\r?\n^│[ \t]*Tasks[ \t]*│\r?\n(?:^│[^\r\n]*│\r?\n)*^╰[─]+╯\s*\z']
+
 '@
+    $builder = [Text.StringBuilder]::new($manifest)
+    [void]$builder.AppendLine()
+
+    $cancellingPattern = '(?im)^[ \t]*(?:[^○◎◉●\u2801-\u28ff\r\n]*·[ \t]*)*[○◎◉●\u2801-\u28ff][ \t]+Cancelling\b[^\r\n]*'
+    $backgroundPattern = '(?im)^[ \t]*(?:[^○◎◉●\u2801-\u28ff\r\n]*·[ \t]*)*[○◎◉●\u2801-\u28ff][ \t]+Waiting for background agents(?:(?:[ \t]|·)[^\r\n]*)?'
+    $interruptPattern = '(?im)^[ \t]*(?:[^○◎◉●\u2801-\u28ff\r\n]*·[ \t]*)*[○◎◉●\u2801-\u28ff][ \t]+\S[^\r\n]*?(?:(?:ctrl|cmd)\+c|esc(?:[ \t]+(?:again|esc))?)[ \t]+(?:to[ \t]+)?(?:interrupt|stop[ \t]+agents|clear[ \t]+input|edit[ \t]+prompt|cancel)\b[^\r\n]*'
+    $wrappedPattern = '(?im)^[ \t]*(?:[^○◎◉●\u2801-\u28ff\r\n]*·[ \t]*)*[○◎◉●\u2801-\u28ff][ \t]+\S[^\r\n]*\r?\n[ \t]*(?:·[ \t]*)?(?:(?:\d+(?:\.\d+)?[ \t]+[KMG]?i?B)[ \t]+)?(?:(?:ctrl|cmd)\+c|esc(?:[ \t]+(?:again|esc))?)[ \t]+(?:to[ \t]+)?(?:interrupt|stop[ \t]+agents|clear[ \t]+input|edit[ \t]+prompt|cancel)\b[^\r\n]*'
+    $idlePattern = '(?im)^[ \t]*(?:← open sidebar[ \t]*·[ \t]*)?(?:Interactive|Plan|Autopilot(?:[ \t]+\([^)]*\))?)[ \t]*·[ \t]*[^·\r\n]+[ \t]*·[ \t]*/[ \t]*(?:commands|(?:c|co|com|comm|comma|comman|command)…|…)[^\r\n]*'
+
+    for ($trailingLines = 0; $trailingLines -le 13; $trailingLines++) {
+        if ($trailingLines -eq 0) {
+            $tailPattern = '(?:\r?\n[^\S\r\n]*)*\r?\z'
+        } else {
+            $tailPattern = "(?:\r?\n(?:[^\S\r\n]*\r?\n)*[^\S\r\n]*\S[^\r\n]*){$trailingLines}(?:\r?\n[^\S\r\n]*)*\r?\z"
+        }
+
+        $workingPriority = 900 - 10 * $trailingLines
+        $idlePriority = $workingPriority - 1
+        [void]$builder.AppendLine('[[rules]]')
+        [void]$builder.AppendLine("id = `"working_footer_$trailingLines`"")
+        [void]$builder.AppendLine('state = "working"')
+        [void]$builder.AppendLine("priority = $workingPriority")
+        [void]$builder.AppendLine('region = "whole_recent"')
+        [void]$builder.AppendLine('visible_working = true')
+        [void]$builder.AppendLine('any = [')
+        [void]$builder.AppendLine("  { regex = ['$cancellingPattern$tailPattern'] },")
+        [void]$builder.AppendLine("  { regex = ['$backgroundPattern$tailPattern'] },")
+        [void]$builder.AppendLine("  { regex = ['$interruptPattern$tailPattern'] },")
+        [void]$builder.AppendLine("  { regex = ['$wrappedPattern$tailPattern'] },")
+        [void]$builder.AppendLine(']')
+        [void]$builder.AppendLine()
+
+        [void]$builder.AppendLine('[[rules]]')
+        [void]$builder.AppendLine("id = `"idle_footer_$trailingLines`"")
+        [void]$builder.AppendLine('state = "idle"')
+        [void]$builder.AppendLine("priority = $idlePriority")
+        [void]$builder.AppendLine('region = "whole_recent"')
+        [void]$builder.AppendLine('visible_idle = true')
+        [void]$builder.AppendLine("regex = ['$idlePattern$tailPattern']")
+        [void]$builder.AppendLine()
+    }
+
+    return $builder.ToString()
 }
 
 function New-HerdrCopilotEvent {
