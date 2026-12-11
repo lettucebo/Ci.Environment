@@ -4238,16 +4238,16 @@ function Get-HerdrCopilotManifestMarker {
 }
 
 function Get-HerdrCopilotManifestVersion {
-    return '2026.12.04.1'
+    return '2026.12.11.1'
 }
 
 function Get-HerdrCopilotManifestText {
     @'
 # Ci.Environment managed herdr override (herdrdev/herdr#5799, #4329)
 id = "copilot"
-version = "2026.12.04.1"
+version = "2026.12.11.1"
 min_engine_version = 1
-updated_at = "2026-12-04T00:00:00Z"
+updated_at = "2026-12-11T00:00:00Z"
 aliases = ["github-copilot", "ghcs"]
 
 [[rules]]
@@ -4262,10 +4262,6 @@ any = [
   { regex = ['(?im)^│[^\n]*enter (?:to )?(?:select|confirm|submit|accept)[^\n]*│\r?\n^│[^\n]*esc (?:to )?cancel[^\n]*│\r?\n(?:^│[^\n]*│\r?\n)*^╰[─]+╯\s*\z'] },
   { regex = ['(?im)^│[^\n]*esc (?:to )?cancel[^\n]*│\r?\n^│[^\n]*enter (?:to )?(?:select|confirm|submit|accept)[^\n]*│\r?\n(?:^│[^\n]*│\r?\n)*^╰[─]+╯\s*\z'] },
 ]
-not = [
-  { contains = ["interactive · manual approval · / commands"] },
-  { contains = ["interactive · manual approval · /…"] },
-]
 
 [[rules]]
 id = "selection_blocker_unframed"
@@ -4278,58 +4274,113 @@ line_regex = [
   '^\s*❯?\s*(?:\d+\.\s+)?(?:Yes|No|Accept|Decline|Submit)\b',
 ]
 regex = ['(?mi)^\s*.*enter (?:to )?(?:select|confirm|submit|accept)\s*·\s*esc (?:to )?cancel\s*\z']
-not = [
-  { contains = ["interactive · manual approval · / commands"] },
-  { contains = ["interactive · manual approval · /…"] },
-]
 
 [[rules]]
 id = "tasks_detail_running"
 state = "working"
 priority = 1100
-region = "bottom_non_empty_lines(10)"
+region = "bottom_non_empty_lines(32)"
 visible_working = true
-regex = ['(?im)^\s*(?:Subagent|Shell command)\b[^\n]*·\s+running\s+\([^\n]*\)\s*\r?\n(?:[^\n]*\r?\n){0,8}^\s*Esc back to tasks[^\n]*\s*\z']
+any = [
+  { regex = ['(?im)^[ \t]*Subagent\b[^\r\n]*·[ \t]*running(?:[ \t]*\([^\r\n)]*\))?[^\r\n]*\r?\n(?:[^\r\n]*\r?\n){0,12}^[ \t]*Esc[ \t]+(?:back[ \t]+to[ \t]+tasks|clear)\b[^\r\n]*\s*\z'] },
+  { regex = ['(?im)^╭[─]+╮\r?\n^│[ \t]*Shell Details[ \t]*│\r?\n(?:^│[ \t]*(?:─+[ \t]*)?│\r?\n){0,2}^│[ \t]*Status:[ \t]*[◎◉●\u2801-\u28ff][ \t]*Running(?:[ \t]*\([^\r\n)]*\))?[^\r\n]*│\r?\n(?:^│[^\r\n]*│\r?\n)*^╰[─]+╯\s*\z'] },
+]
+not = [
+  { regex = ['(?im)^[ \t]*(?:← open sidebar[ \t]*·[ \t]*)?(?:Interactive|Plan|Autopilot(?:[ \t]+\([^)]*\))?)[ \t]*·[ \t]*[^·\r\n]+[ \t]*·[ \t]*/[ \t]*(?:commands|comm…|…)[^\r\n]*\s*\z'] },
+]
+
+[[rules]]
+id = "tasks_detail_idle"
+state = "idle"
+priority = 1110
+region = "bottom_non_empty_lines(16)"
+visible_idle = true
+any = [
+  { regex = ['(?im)^[ \t]*Subagent\b[^\r\n]*·[ \t]*(?:idle|completed|finished)(?:[ \t]*\([^\r\n)]*\))?[^\r\n]*\r?\n(?:[ \t]*Model:[^\r\n]*\r?\n)?(?:[ \t]*\r?\n)*^╻[^\r\n]*\r?\n(?:^┃[^\r\n]*\r?\n)*^╹[^\r\n]*\r?\n(?:[ \t]*\r?\n)*^[ \t]*Esc[ \t]+(?:back[ \t]+to[ \t]+tasks|clear)\b[^\r\n]*\s*\z'] },
+  { regex = ['(?im)^╭[─]+╮\r?\n^│[ \t]*Shell Details[ \t]*│\r?\n(?:^│[ \t]*(?:─+[ \t]*)?│\r?\n){0,2}^│[ \t]*Status:[ \t]*(?:○[ \t]*)?(?:Idle|Completed|Finished)\b[^\r\n]*│\r?\n(?:^│[^\r\n]*│\r?\n)*^╰[─]+╯\s*\z'] },
+]
 
 [[rules]]
 id = "tasks_list_running"
 state = "working"
 priority = 1050
-region = "bottom_non_empty_lines(16)"
+region = "bottom_non_empty_lines(24)"
 visible_working = true
-regex = ['(?im)^╭[─]+╮\r?\n^│\s*Tasks\s*│\r?\n(?:(?:│[^\n]*│)\r?\n)*^│\s*❯?\s*[◎◉●]\s+[^\n]*│\r?\n(?:(?:│[^\n]*│)\r?\n)*^│[^\n]*enter details[^\n]*│\r?\n(?:(?:│[^\n]*│)\r?\n)*^│[^\n]*esc close[^\n]*│\r?\n^╰[─]+╯\s*\z']
+regex = ['(?im)^╭[─]+╮\r?\n^│[ \t]*Tasks[ \t]*│\r?\n(?:^│[^\r\n]*│\r?\n)*^│[ \t]*❯?[ \t]*[◎◉●\u2801-\u28ff][ \t]+[^\r\n]*│\r?\n(?:^│[^\r\n]*│\r?\n)*^╰[─]+╯\s*\z']
 
 [[rules]]
 id = "background_agents_working"
 state = "working"
 priority = 110
-region = "bottom_non_empty_lines(1)"
+region = "bottom_non_empty_lines(14)"
 visible_working = true
-line_regex = ['^\s*(?:[^○◎◉●\n]*·\s*)*[○◎◉●]\s+Waiting for background agents(?:\s|·|$)']
+regex = ['(?im)^[ \t]*(?:[^○◎◉●\u2801-\u28ff\r\n]*·[ \t]*)*[○◎◉●\u2801-\u28ff][ \t]+Waiting for background agents(?:[ \t]|·|$)[^\r\n]*(?:\r?\n[^\r\n]*){0,13}\z']
+not = [
+  { regex = ['(?im)^╭[─]+╮\r?\n^│[ \t]*Tasks[ \t]*│\r?\n(?:^│[^\r\n]*│\r?\n)*^╰[─]+╯\s*\z'] },
+  { regex = ['(?im)^[ \t]*(?:[^○◎◉●\u2801-\u28ff\r\n]*·[ \t]*)*[○◎◉●\u2801-\u28ff][ \t]+(?:Cancelling\b|Waiting for background agents\b|\S[^\r\n]*?(?:(?:ctrl|cmd)\+c|esc(?:[ \t]+(?:again|esc))?)[ \t]+(?:to[ \t]+)?(?:interrupt|stop[ \t]+agents|clear[ \t]+input|edit[ \t]+prompt|cancel)\b)[^\r\n]*(?:\r?\n[^\r\n]*){0,12}^[ \t]*(?:← open sidebar[ \t]*·[ \t]*)?(?:Interactive|Plan|Autopilot(?:[ \t]+\([^)]*\))?)[ \t]*·[ \t]*[^·\r\n]+[ \t]*·[ \t]*/[ \t]*(?:commands|comm…|…)[^\r\n]*(?:\r?\n[^\r\n]*){0,12}\z'] },
+  { regex = ['(?im)^[ \t]*(?:[^○◎◉●\u2801-\u28ff\r\n]*·[ \t]*)*[○◎◉●\u2801-\u28ff][ \t]+\S[^\r\n]*\r?\n[ \t]*(?:·[ \t]*)?(?:(?:\d+(?:\.\d+)?[ \t]+[KMG]?i?B)[ \t]+)?(?:(?:ctrl|cmd)\+c|esc(?:[ \t]+(?:again|esc))?)[ \t]+(?:to[ \t]+)?(?:interrupt|stop[ \t]+agents|clear[ \t]+input|edit[ \t]+prompt|cancel)\b[^\r\n]*(?:\r?\n[^\r\n]*){0,11}^[ \t]*(?:← open sidebar[ \t]*·[ \t]*)?(?:Interactive|Plan|Autopilot(?:[ \t]+\([^)]*\))?)[ \t]*·[ \t]*[^·\r\n]+[ \t]*·[ \t]*/[ \t]*(?:commands|comm…|…)[^\r\n]*(?:\r?\n[^\r\n]*){0,12}\z'] },
+  { regex = ['(?im)^[ \t]*Subagent\b[^\r\n]*·[ \t]*(?:idle|completed|finished)(?:[ \t]*\([^\r\n)]*\))?[^\r\n]*\r?\n(?:[^\r\n]*\r?\n){0,12}^[ \t]*Esc[ \t]+(?:back[ \t]+to[ \t]+tasks|clear)\b[^\r\n]*\s*\z'] },
+  { regex = ['(?im)^╭[─]+╮\r?\n^│[ \t]*Shell Details[ \t]*│\r?\n(?:^│[ \t]*(?:─+[ \t]*)?│\r?\n){0,2}^│[ \t]*Status:[ \t]*(?:○[ \t]*)?(?:Idle|Completed|Finished)\b[^\r\n]*│\r?\n(?:^│[^\r\n]*│\r?\n)*^╰[─]+╯\s*\z'] },
+]
+
+[[rules]]
+id = "working_interrupt_footer_after_idle"
+state = "working"
+priority = 108
+region = "bottom_non_empty_lines(14)"
+visible_working = true
+any = [
+  { regex = ['(?im)^[ \t]*(?:← open sidebar[ \t]*·[ \t]*)?(?:Interactive|Plan|Autopilot(?:[ \t]+\([^)]*\))?)[ \t]*·[ \t]*[^·\r\n]+[ \t]*·[ \t]*/[ \t]*(?:commands|comm…|…)[^\r\n]*\r?\n(?:[^\r\n]*\r?\n){0,11}^[ \t]*(?:[^○◎◉●\u2801-\u28ff\r\n]*·[ \t]*)*[○◎◉●\u2801-\u28ff][ \t]+(?:Cancelling\b|Waiting for background agents\b|\S[^\r\n]*?(?:(?:ctrl|cmd)\+c|esc(?:[ \t]+(?:again|esc))?)[ \t]+(?:to[ \t]+)?(?:interrupt|stop[ \t]+agents|clear[ \t]+input|edit[ \t]+prompt|cancel)\b)[^\r\n]*(?:\r?\n[^\r\n]*){0,11}\z'] },
+  { regex = ['(?im)^[ \t]*(?:← open sidebar[ \t]*·[ \t]*)?(?:Interactive|Plan|Autopilot(?:[ \t]+\([^)]*\))?)[ \t]*·[ \t]*[^·\r\n]+[ \t]*·[ \t]*/[ \t]*(?:commands|comm…|…)[^\r\n]*\r?\n(?:[^\r\n]*\r?\n){0,10}^[ \t]*(?:[^○◎◉●\u2801-\u28ff\r\n]*·[ \t]*)*[○◎◉●\u2801-\u28ff][ \t]+\S[^\r\n]*\r?\n[ \t]*(?:·[ \t]*)?(?:(?:\d+(?:\.\d+)?[ \t]+[KMG]?i?B)[ \t]+)?(?:(?:ctrl|cmd)\+c|esc(?:[ \t]+(?:again|esc))?)[ \t]+(?:to[ \t]+)?(?:interrupt|stop[ \t]+agents|clear[ \t]+input|edit[ \t]+prompt|cancel)\b[^\r\n]*(?:\r?\n[^\r\n]*){0,10}\z'] },
+]
+not = [
+  { regex = ['(?im)^╭[─]+╮\r?\n^│[ \t]*Tasks[ \t]*│\r?\n(?:^│[^\r\n]*│\r?\n)*^╰[─]+╯\s*\z'] },
+  { regex = ['(?im)^[ \t]*Subagent\b[^\r\n]*·[ \t]*(?:idle|completed|finished)(?:[ \t]*\([^\r\n)]*\))?[^\r\n]*\r?\n(?:[^\r\n]*\r?\n){0,12}^[ \t]*Esc[ \t]+(?:back[ \t]+to[ \t]+tasks|clear)\b[^\r\n]*\s*\z'] },
+  { regex = ['(?im)^╭[─]+╮\r?\n^│[ \t]*Shell Details[ \t]*│\r?\n(?:^│[ \t]*(?:─+[ \t]*)?│\r?\n){0,2}^│[ \t]*Status:[ \t]*(?:○[ \t]*)?(?:Idle|Completed|Finished)\b[^\r\n]*│\r?\n(?:^│[^\r\n]*│\r?\n)*^╰[─]+╯\s*\z'] },
+  { regex = ['(?im)^[^\r\n]*/[ \t]*(?:commands|comm…|…)[^\r\n]*\r?\n(?:[^\r\n]*\r?\n){0,4}^[ \t]*[^\r\n]*[○◎◉●\u2801-\u28ff][ \t]+[^\r\n]*(?:(?:ctrl|cmd)\+c|esc(?:[ \t]+(?:again|esc))?)[ \t]+(?:to[ \t]+)?(?:interrupt|stop[ \t]+agents|clear[ \t]+input|edit[ \t]+prompt|cancel)\b[^\r\n]*\r?\n(?:[^\r\n]*\r?\n){0,4}^[^\r\n]*/[ \t]*(?:commands|comm…|…)[^\r\n]*(?:\r?\n[^\r\n]*){0,4}\z'] },
+  { regex = ['(?im)^[^\r\n]*/[ \t]*(?:commands|comm…|…)[^\r\n]*\r?\n(?:[^\r\n]*\r?\n){0,3}^[ \t]*[^\r\n]*[○◎◉●\u2801-\u28ff][ \t]+\S[^\r\n]*\r?\n[ \t]*(?:(?:ctrl|cmd)\+c|esc(?:[ \t]+(?:again|esc))?)[ \t]+(?:to[ \t]+)?(?:interrupt|stop[ \t]+agents|clear[ \t]+input|edit[ \t]+prompt|cancel)\b[^\r\n]*\r?\n(?:[^\r\n]*\r?\n){0,3}^[^\r\n]*/[ \t]*(?:commands|comm…|…)[^\r\n]*(?:\r?\n[^\r\n]*){0,4}\z'] },
+]
 
 [[rules]]
 id = "working_interrupt_footer_wrapped"
 state = "working"
 priority = 106
-region = "bottom_non_empty_lines(2)"
+region = "bottom_non_empty_lines(14)"
 visible_working = true
-regex = ['(?im)^\s*(?:[^○◎◉●\n]*·\s*)*[○◎◉●]\s+(?:Working\b|Executing\b|Running\b|Thinking\b|\S+(?:\s+\S+)+)[^\r\n]*\r?\n\s*(?:·\s*)?(?:(?:\d+(?:\.\d+)? [KMG]?i?B)\s+)?(?:(?:ctrl|cmd)\+c|esc(?:\s+(?:again|esc))?)\s+(?:to\s+)?(?:interrupt|stop agents|clear input|edit prompt|cancel)\b[^\r\n]*\s*\z']
+regex = ['(?im)^[ \t]*(?:[^○◎◉●\u2801-\u28ff\r\n]*·[ \t]*)*[○◎◉●\u2801-\u28ff][ \t]+\S[^\r\n]*\r?\n[ \t]*(?:·[ \t]*)?(?:(?:\d+(?:\.\d+)?[ \t]+[KMG]?i?B)[ \t]+)?(?:(?:ctrl|cmd)\+c|esc(?:[ \t]+(?:again|esc))?)[ \t]+(?:to[ \t]+)?(?:interrupt|stop[ \t]+agents|clear[ \t]+input|edit[ \t]+prompt|cancel)\b[^\r\n]*(?:\r?\n[^\r\n]*){0,12}\z']
+not = [
+  { regex = ['(?im)^╭[─]+╮\r?\n^│[ \t]*Tasks[ \t]*│\r?\n(?:^│[^\r\n]*│\r?\n)*^╰[─]+╯\s*\z'] },
+  { regex = ['(?im)^[ \t]*(?:[^○◎◉●\u2801-\u28ff\r\n]*·[ \t]*)*[○◎◉●\u2801-\u28ff][ \t]+(?:Cancelling\b|Waiting for background agents\b|\S[^\r\n]*?(?:(?:ctrl|cmd)\+c|esc(?:[ \t]+(?:again|esc))?)[ \t]+(?:to[ \t]+)?(?:interrupt|stop[ \t]+agents|clear[ \t]+input|edit[ \t]+prompt|cancel)\b)[^\r\n]*(?:\r?\n[^\r\n]*){0,12}^[ \t]*(?:← open sidebar[ \t]*·[ \t]*)?(?:Interactive|Plan|Autopilot(?:[ \t]+\([^)]*\))?)[ \t]*·[ \t]*[^·\r\n]+[ \t]*·[ \t]*/[ \t]*(?:commands|comm…|…)[^\r\n]*(?:\r?\n[^\r\n]*){0,12}\z'] },
+  { regex = ['(?im)^[ \t]*(?:[^○◎◉●\u2801-\u28ff\r\n]*·[ \t]*)*[○◎◉●\u2801-\u28ff][ \t]+\S[^\r\n]*\r?\n[ \t]*(?:·[ \t]*)?(?:(?:\d+(?:\.\d+)?[ \t]+[KMG]?i?B)[ \t]+)?(?:(?:ctrl|cmd)\+c|esc(?:[ \t]+(?:again|esc))?)[ \t]+(?:to[ \t]+)?(?:interrupt|stop[ \t]+agents|clear[ \t]+input|edit[ \t]+prompt|cancel)\b[^\r\n]*(?:\r?\n[^\r\n]*){0,11}^[ \t]*(?:← open sidebar[ \t]*·[ \t]*)?(?:Interactive|Plan|Autopilot(?:[ \t]+\([^)]*\))?)[ \t]*·[ \t]*[^·\r\n]+[ \t]*·[ \t]*/[ \t]*(?:commands|comm…|…)[^\r\n]*(?:\r?\n[^\r\n]*){0,12}\z'] },
+  { regex = ['(?im)^[ \t]*Subagent\b[^\r\n]*·[ \t]*(?:idle|completed|finished)(?:[ \t]*\([^\r\n)]*\))?[^\r\n]*\r?\n(?:[^\r\n]*\r?\n){0,12}^[ \t]*Esc[ \t]+(?:back[ \t]+to[ \t]+tasks|clear)\b[^\r\n]*\s*\z'] },
+  { regex = ['(?im)^╭[─]+╮\r?\n^│[ \t]*Shell Details[ \t]*│\r?\n(?:^│[ \t]*(?:─+[ \t]*)?│\r?\n){0,2}^│[ \t]*Status:[ \t]*(?:○[ \t]*)?(?:Idle|Completed|Finished)\b[^\r\n]*│\r?\n(?:^│[^\r\n]*│\r?\n)*^╰[─]+╯\s*\z'] },
+]
 
 [[rules]]
 id = "working_interrupt_footer"
 state = "working"
 priority = 105
-region = "bottom_non_empty_lines(1)"
+region = "bottom_non_empty_lines(14)"
 visible_working = true
-line_regex = ['(?i)^\s*(?:[^○◎◉●\n]*·\s*)*[○◎◉●]\s+(?:Cancelling(?:\s|·|$)|(?:Working\b|Executing\b|Running\b|Thinking\b|\S+(?:\s+\S+)+).*?\b(?:(?:ctrl|cmd)\+c|esc(?:\s+(?:again|esc))?)\s+(?:to\s+)?(?:interrupt|stop agents|clear input|edit prompt|cancel)\b)']
+any = [
+  { regex = ['(?im)^[ \t]*(?:[^○◎◉●\u2801-\u28ff\r\n]*·[ \t]*)*[○◎◉●\u2801-\u28ff][ \t]+Cancelling\b[^\r\n]*(?:\r?\n[^\r\n]*){0,13}\z'] },
+  { regex = ['(?im)^[ \t]*(?:[^○◎◉●\u2801-\u28ff\r\n]*·[ \t]*)*[○◎◉●\u2801-\u28ff][ \t]+\S[^\r\n]*?(?:(?:ctrl|cmd)\+c|esc(?:[ \t]+(?:again|esc))?)[ \t]+(?:to[ \t]+)?(?:interrupt|stop[ \t]+agents|clear[ \t]+input|edit[ \t]+prompt|cancel)\b[^\r\n]*(?:\r?\n[^\r\n]*){0,13}\z'] },
+]
+not = [
+  { regex = ['(?im)^╭[─]+╮\r?\n^│[ \t]*Tasks[ \t]*│\r?\n(?:^│[^\r\n]*│\r?\n)*^╰[─]+╯\s*\z'] },
+  { regex = ['(?im)^[ \t]*(?:[^○◎◉●\u2801-\u28ff\r\n]*·[ \t]*)*[○◎◉●\u2801-\u28ff][ \t]+(?:Cancelling\b|Waiting for background agents\b|\S[^\r\n]*?(?:(?:ctrl|cmd)\+c|esc(?:[ \t]+(?:again|esc))?)[ \t]+(?:to[ \t]+)?(?:interrupt|stop[ \t]+agents|clear[ \t]+input|edit[ \t]+prompt|cancel)\b)[^\r\n]*(?:\r?\n[^\r\n]*){0,12}^[ \t]*(?:← open sidebar[ \t]*·[ \t]*)?(?:Interactive|Plan|Autopilot(?:[ \t]+\([^)]*\))?)[ \t]*·[ \t]*[^·\r\n]+[ \t]*·[ \t]*/[ \t]*(?:commands|comm…|…)[^\r\n]*(?:\r?\n[^\r\n]*){0,12}\z'] },
+  { regex = ['(?im)^[ \t]*(?:[^○◎◉●\u2801-\u28ff\r\n]*·[ \t]*)*[○◎◉●\u2801-\u28ff][ \t]+\S[^\r\n]*\r?\n[ \t]*(?:·[ \t]*)?(?:(?:\d+(?:\.\d+)?[ \t]+[KMG]?i?B)[ \t]+)?(?:(?:ctrl|cmd)\+c|esc(?:[ \t]+(?:again|esc))?)[ \t]+(?:to[ \t]+)?(?:interrupt|stop[ \t]+agents|clear[ \t]+input|edit[ \t]+prompt|cancel)\b[^\r\n]*(?:\r?\n[^\r\n]*){0,11}^[ \t]*(?:← open sidebar[ \t]*·[ \t]*)?(?:Interactive|Plan|Autopilot(?:[ \t]+\([^)]*\))?)[ \t]*·[ \t]*[^·\r\n]+[ \t]*·[ \t]*/[ \t]*(?:commands|comm…|…)[^\r\n]*(?:\r?\n[^\r\n]*){0,12}\z'] },
+  { regex = ['(?im)^[ \t]*Subagent\b[^\r\n]*·[ \t]*(?:idle|completed|finished)(?:[ \t]*\([^\r\n)]*\))?[^\r\n]*\r?\n(?:[^\r\n]*\r?\n){0,12}^[ \t]*Esc[ \t]+(?:back[ \t]+to[ \t]+tasks|clear)\b[^\r\n]*\s*\z'] },
+  { regex = ['(?im)^╭[─]+╮\r?\n^│[ \t]*Shell Details[ \t]*│\r?\n(?:^│[ \t]*(?:─+[ \t]*)?│\r?\n){0,2}^│[ \t]*Status:[ \t]*(?:○[ \t]*)?(?:Idle|Completed|Finished)\b[^\r\n]*│\r?\n(?:^│[^\r\n]*│\r?\n)*^╰[─]+╯\s*\z'] },
+]
 
 [[rules]]
 id = "idle_footer"
 state = "idle"
 priority = 90
-region = "bottom_non_empty_lines(1)"
+region = "bottom_non_empty_lines(14)"
 visible_idle = true
-line_regex = ['^\s*(?:← open sidebar\s*·\s*)?(?:Interactive|Plan|Autopilot(?:\s+\([^)]*\))?)\s*·\s*[^·\n]+\s*·\s*/\s*(?:commands|comm…|…)(?:\s|$)']
+regex = ['(?im)^[ \t]*(?:← open sidebar[ \t]*·[ \t]*)?(?:Interactive|Plan|Autopilot(?:[ \t]+\([^)]*\))?)[ \t]*·[ \t]*[^·\r\n]+[ \t]*·[ \t]*/[ \t]*(?:commands|comm…|…)[^\r\n]*(?:\r?\n[^\r\n]*){0,13}\z']
 '@
 }
 
@@ -4644,46 +4695,86 @@ function Test-HerdrCopilotReloadPayload {
     } catch {
         return [pscustomobject]@{ Valid = $false; Message = "invalid JSON: $($_.Exception.Message)" }
     }
-    if ($null -ne $response.error) {
+    if ($response -isnot [pscustomobject]) {
+        return [pscustomobject]@{ Valid = $false; Message = 'Herdr reload response must be one JSON object.' }
+    }
+    $errorProperty = $response.PSObject.Properties['error']
+    if ($null -ne $errorProperty -and $null -ne $errorProperty.Value) {
         return [pscustomobject]@{
             Valid = $false
-            Message = "Herdr returned error $($response.error.code): $($response.error.message)"
+            Message = 'Herdr reload response contains an error.'
         }
     }
-    $manifests = @($response.result.manifests)
-    $copilot = @($manifests | Where-Object { $_.agent -ceq 'copilot' })
-    if ($copilot.Count -ne 1) {
+
+    $resultProperty = $response.PSObject.Properties['result']
+    if ($null -eq $resultProperty -or $resultProperty.Value -isnot [pscustomobject]) {
+        return [pscustomobject]@{ Valid = $false; Message = 'Herdr reload response result must be an object.' }
+    }
+    $manifestsProperty = $resultProperty.Value.PSObject.Properties['manifests']
+    if ($null -eq $manifestsProperty -or $manifestsProperty.Value -isnot [Array]) {
+        return [pscustomobject]@{ Valid = $false; Message = 'Herdr reload response manifests must be an array.' }
+    }
+
+    $copilotEntries = [Collections.Generic.List[object]]::new()
+    foreach ($candidate in $manifestsProperty.Value) {
+        if ($candidate -isnot [pscustomobject]) {
+            return [pscustomobject]@{ Valid = $false; Message = 'Herdr manifest entries must be objects.' }
+        }
+        $agentProperty = $candidate.PSObject.Properties['agent']
+        if ($null -eq $agentProperty -or $agentProperty.Value -isnot [string]) {
+            return [pscustomobject]@{ Valid = $false; Message = 'Herdr manifest agent must be a scalar string.' }
+        }
+        if ($agentProperty.Value -ceq 'copilot') {
+            $copilotEntries.Add($candidate)
+        }
+    }
+    if ($copilotEntries.Count -ne 1) {
         return [pscustomobject]@{
             Valid = $false
-            Message = "Herdr reload returned $($copilot.Count) Copilot manifest entries."
+            Message = "Herdr reload returned $($copilotEntries.Count) Copilot manifest entries."
         }
     }
-    $entry = $copilot[0]
-    $warning = if ($null -ne $entry.PSObject.Properties['warning']) {
-        [string]$entry.warning
-    } else {
-        ''
+    $entry = $copilotEntries[0]
+    $sourceProperty = $entry.PSObject.Properties['source']
+    $sourceKindProperty = $entry.PSObject.Properties['source_kind']
+    $activeVersionProperty = $entry.PSObject.Properties['active_version']
+    $shadowingProperty = $entry.PSObject.Properties['local_override_shadowing_remote']
+    $warningProperty = $entry.PSObject.Properties['warning']
+    if ($null -eq $sourceProperty -or $sourceProperty.Value -isnot [string] -or
+        $null -eq $sourceKindProperty -or $sourceKindProperty.Value -isnot [string] -or
+        $null -eq $activeVersionProperty -or $activeVersionProperty.Value -isnot [string] -or
+        $null -eq $shadowingProperty -or $shadowingProperty.Value -isnot [bool]) {
+        return [pscustomobject]@{
+            Valid = $false
+            Message = 'Herdr Copilot manifest source, source_kind, active_version, and local_override_shadowing_remote must be scalar values with the expected types.'
+        }
     }
+    $warning = ''
+    if ($null -ne $warningProperty) {
+        if ($warningProperty.Value -isnot [string]) {
+            return [pscustomobject]@{
+                Valid = $false
+                Message = 'Herdr Copilot manifest warning must be omitted or a scalar string.'
+            }
+        }
+        $warning = $warningProperty.Value
+    }
+
     $expectedSource = [IO.Path]::GetFullPath($ManifestPath)
     $actualSource = $null
     try {
-        $actualSource = [IO.Path]::GetFullPath([string]$entry.source)
+        $actualSource = [IO.Path]::GetFullPath($sourceProperty.Value)
     } catch {
         return [pscustomobject]@{ Valid = $false; Message = "Herdr returned an invalid Copilot manifest source." }
     }
-    $shadowing = $null
-    if ($null -ne $entry.PSObject.Properties['local_override_shadowing_remote']) {
-        $shadowing = $entry.PSObject.Properties['local_override_shadowing_remote'].Value
-    }
-    if ($entry.source_kind -cne 'local override' -or
+    if ($sourceKindProperty.Value -cne 'local override' -or
         -not [string]::Equals($actualSource, $expectedSource, [StringComparison]::OrdinalIgnoreCase) -or
-        $entry.active_version -cne (Get-HerdrCopilotManifestVersion) -or
-        $shadowing -isnot [bool] -or
-        -not $shadowing -or
+        $activeVersionProperty.Value -cne (Get-HerdrCopilotManifestVersion) -or
+        -not $shadowingProperty.Value -or
         -not [string]::IsNullOrWhiteSpace($warning)) {
         return [pscustomobject]@{
             Valid = $false
-            Message = "Copilot manifest reload did not verify (source='$($entry.source)', kind='$($entry.source_kind)', version='$($entry.active_version)', shadowing='$($entry.local_override_shadowing_remote)', warning='$warning')."
+            Message = "Copilot manifest reload did not verify (source='$($sourceProperty.Value)', kind='$($sourceKindProperty.Value)', version='$($activeVersionProperty.Value)', shadowing='$($shadowingProperty.Value)', warning='$warning')."
         }
     }
     return [pscustomobject]@{ Valid = $true; Message = "Herdr loaded Copilot manifest $(Get-HerdrCopilotManifestVersion) from '$expectedSource'." }

@@ -73,7 +73,9 @@ $environmentNames = @(
     'XDG_CONFIG_HOME',
     'HERDR_SOCKET_PATH',
     'HERDR_SESSION',
-    'COPILOT_HOME'
+    'COPILOT_HOME',
+    'DOTNET_CLI_TELEMETRY_OPTOUT',
+    'DOTNET_SKIP_FIRST_TIME_EXPERIENCE'
 )
 $originalEnvironment = @{}
 foreach ($name in $environmentNames) {
@@ -153,8 +155,10 @@ try {
             'selection_blocker',
             'selection_blocker_unframed',
             'tasks_detail_running',
+            'tasks_detail_idle',
             'tasks_list_running',
             'background_agents_working',
+            'working_interrupt_footer_after_idle',
             'working_interrupt_footer_wrapped',
             'working_interrupt_footer',
             'idle_footer'
@@ -460,6 +464,81 @@ $decoded = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($base64))
                 -Json $untyped -ManifestPath $path).Valid) `
                 "non-Boolean shadowing value '$falseValue' must be rejected"
         }
+
+        $warningNull = [ordered]@{
+            result = @{
+                manifests = @(@{
+                    agent = 'copilot'
+                    source = $path
+                    source_kind = 'local override'
+                    active_version = (Get-HerdrCopilotManifestVersion)
+                    local_override_shadowing_remote = $true
+                    warning = $null
+                })
+            }
+        } | ConvertTo-Json -Depth 10 -Compress
+        Assert (-not (Test-HerdrCopilotReloadPayload `
+            -Json $warningNull -ManifestPath $path).Valid) `
+            'explicit null warning must be rejected'
+
+        foreach ($warningValue in @(
+            [object[]]@('fallback'),
+            [object[]]@()
+        )) {
+            $malformedWarning = [ordered]@{
+                result = @{
+                    manifests = @(@{
+                        agent = 'copilot'
+                        source = $path
+                        source_kind = 'local override'
+                        active_version = (Get-HerdrCopilotManifestVersion)
+                        local_override_shadowing_remote = $true
+                        warning = $warningValue
+                    })
+                }
+            } | ConvertTo-Json -Depth 10 -Compress
+            Assert (-not (Test-HerdrCopilotReloadPayload `
+                -Json $malformedWarning -ManifestPath $path).Valid) `
+                'array-valued warning must be rejected'
+        }
+
+        foreach ($field in @('agent', 'source', 'source_kind', 'active_version')) {
+            $entry = [ordered]@{
+                agent = 'copilot'
+                source = $path
+                source_kind = 'local override'
+                active_version = (Get-HerdrCopilotManifestVersion)
+                local_override_shadowing_remote = $true
+            }
+            $entry[$field] = [object[]]@([string]$entry[$field])
+            $malformedScalar = [ordered]@{
+                result = @{ manifests = @($entry) }
+            } | ConvertTo-Json -Depth 10 -Compress
+            Assert (-not (Test-HerdrCopilotReloadPayload `
+                -Json $malformedScalar -ManifestPath $path).Valid) `
+                "singleton-array $field must be rejected"
+        }
+
+        foreach ($field in @('source', 'source_kind', 'active_version', 'local_override_shadowing_remote')) {
+            $entry = [ordered]@{
+                agent = 'copilot'
+                source = $path
+                source_kind = 'local override'
+                active_version = (Get-HerdrCopilotManifestVersion)
+                local_override_shadowing_remote = $true
+            }
+            $entry[$field] = if ($field -eq 'local_override_shadowing_remote') {
+                [ordered]@{ value = $true }
+            } else {
+                [ordered]@{ value = [string]$entry[$field] }
+            }
+            $malformedObject = [ordered]@{
+                result = @{ manifests = @($entry) }
+            } | ConvertTo-Json -Depth 10 -Compress
+            Assert (-not (Test-HerdrCopilotReloadPayload `
+                -Json $malformedObject -ManifestPath $path).Valid) `
+                "object-valued $field must be rejected"
+        }
     }
 
     Invoke-Test -Name 'skip integration when Copilot CLI is absent' -Action {
@@ -554,8 +633,12 @@ $decoded = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($base64))
     Invoke-Test -Name 'classify final Copilot frames with a real Herdr server' -Action {
         $herdrCommand = Get-Command herdr -CommandType Application -ErrorAction SilentlyContinue
         if (-not $herdrCommand) {
-            Write-Host 'SKIP: herdr is not installed for manifest-engine fixtures'
-            return
+            throw 'FAIL: Herdr 0.9.5 is required for manifest-engine fixtures'
+        }
+        $herdrVersion = & $herdrCommand.Source --version 2>&1
+        if ($LASTEXITCODE -ne 0 -or
+            ($herdrVersion -join ' ') -notmatch '(?i)\bherdr 0\.9\.5\b') {
+            throw "FAIL: manifest-engine fixtures require Herdr 0.9.5; observed '$($herdrVersion -join ' ')'"
         }
 
         $engineRoot = Join-Path $fixtureRoot 'manifest-engine'
@@ -605,13 +688,77 @@ $decoded = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($base64))
                     " ◉ Working ·`n   2.2 KiB ctrl+c interrupt",
                     'working', 'working_interrupt_footer_wrapped'
                 )
+                'active-truncated-label' = @(
+                    " ◉ Investigati… ctrl+c interrupt",
+                    'working', 'working_interrupt_footer'
+                )
+                'active-braille-spinner' = @(
+                    " ⠋ Working · 1.2 KiB ctrl+c interrupt",
+                    'working', 'working_interrupt_footer'
+                )
+                'active-custom-status-rows' = @(
+                    " ◉ Working · 2.2 KiB ctrl+c interrupt`n custom row 1`n custom row 2`n custom row 3`n custom row 4`n custom row 5`n custom row 6`n custom row 7`n custom row 8`n custom row 9`n custom row 10`n custom row 11`n custom row 12`n custom row 13",
+                    'working', 'working_interrupt_footer'
+                )
+                'background-custom-status-rows' = @(
+                    " ○ Waiting for background agents · ctrl+c interrupt`n custom row 1`n custom row 2`n custom row 3`n custom row 4`n custom row 5`n custom row 6`n custom row 7`n custom row 8`n custom row 9`n custom row 10`n custom row 11`n custom row 12`n custom row 13",
+                    'working', 'background_agents_working'
+                )
+                'background-exact-line' = @(
+                    " ○ Waiting for background agents",
+                    'working', 'background_agents_working'
+                )
+                'active-shaped-transcript-then-idle' = @(
+                    " ◉ Working · 2.2 KiB ctrl+c interrupt`n custom transcript row`nInteractive · Manual Approval · / commands GPT-6.1 Sol",
+                    'idle', 'idle_footer'
+                )
+                'quoted-idle-before-genuine-active-footer' = @(
+                    "Interactive · Manual Approval · / commands GPT-6.1 Sol`n custom transcript row`n ◉ Working · 2.2 KiB ctrl+c interrupt",
+                    'working', 'working_interrupt_footer_after_idle'
+                )
+                'prefixed-quoted-idle-before-genuine-active-footer' = @(
+                    "Interactive · Manual Approval · / commands GPT-6.1 Sol`n custom transcript row`n ← open sidebar · ◉ Working · 2.2 KiB ctrl+c interrupt",
+                    'working', 'working_interrupt_footer_after_idle'
+                )
+                'stale-active-idle-then-genuine-active-footer' = @(
+                    "◉ Working · 1.1 KiB ctrl+c interrupt`nInteractive · Manual Approval · / commands GPT-6.1 Sol`n custom transcript row`n ← open sidebar · ◉ Working · 2.2 KiB ctrl+c interrupt",
+                    'working', 'working_interrupt_footer_after_idle'
+                )
+                'stale-active-idle-then-genuine-active-with-seven-custom-rows' = @(
+                    "◉ Working · 1.1 KiB ctrl+c interrupt`nInteractive · Manual Approval · / commands GPT-6.1 Sol`n ← open sidebar · ◉ Working · 2.2 KiB ctrl+c interrupt`n status row 1`n status row 2`n status row 3`n status row 4`n status row 5`n status row 6`n main · checks ● passed",
+                    'working', 'working_interrupt_footer_after_idle'
+                )
+                'stale-active-idle-active-final-idle' = @(
+                    "◉ Working · 1.1 KiB ctrl+c interrupt`nInteractive · Manual Approval · / commands GPT-6.1 Sol`n ← open sidebar · ◉ Working · 2.2 KiB ctrl+c interrupt`nInteractive · Manual Approval · / commands GPT-6.1 Sol",
+                    'idle', 'idle_footer'
+                )
+                'active-transcript-before-idle-tasks-frame' = @(
+                    " ◉ Working · 2.2 KiB ctrl+c interrupt`n╭────────────────╮`n│ Tasks │`n│ Subagents │`n│  No subagents │`n│ Shell Commands │`n│  No shell commands │`n│ esc close │`n╰────────────────╯",
+                    'idle', ''
+                )
+                'active-transcript-before-idle-with-spinner-row' = @(
+                    " ◉ Working · 2.2 KiB ctrl+c interrupt`nInteractive · Manual Approval · / commands GPT-6.1 Sol`n main · checks ● passed",
+                    'idle', 'idle_footer'
+                )
                 'permission-wrapped' = @(
                     "╭────────╮`n│ Do you want to run this command? │`n│ ❯ 1. Yes │`n│ ↑/↓ navigate · enter select │`n│ · esc cancel │`n╰────────╯",
+                    'blocked', 'selection_blocker'
+                )
+                'permission-preview-contains-idle-footer' = @(
+                    "╭────────╮`n│ Run Interactive · manual approval · / commands? │`n│ ❯ 1. Yes │`n│ ↑/↓ navigate · enter select · esc cancel │`n╰────────╯",
                     'blocked', 'selection_blocker'
                 )
                 'permission-unframed' = @(
                     "Do you want to run this command?`n❯ 1. Yes`n↑/↓ navigate · enter select · esc cancel",
                     'blocked', 'selection_blocker_unframed'
+                )
+                'permission-unframed-preview-contains-idle-footer' = @(
+                    "Run Interactive · manual approval · / commands?`nDo you want to run this command?`n❯ 1. Yes`n↑/↓ navigate · enter select · esc cancel",
+                    'blocked', 'selection_blocker_unframed'
+                )
+                'stale-permission-unframed-then-idle' = @(
+                    "Do you want to run this command?`n❯ 1. Yes`n↑/↓ navigate · enter select · esc cancel`nInteractive · Manual Approval · / commands GPT-6.1 Sol",
+                    'idle', 'idle_footer'
                 )
                 'stale-permission-before-tasks' = @(
                     "╭────────╮`n│ Do you want to run this command? │`n│ ❯ 1. Yes │`n│ enter select │`n│ esc cancel │`n╰────────╯`n╭────────────────╮`n│ Tasks │`n│ Subagents │`n│  No subagents │`n│ Shell Commands │`n│  No shell commands │`n│ esc close │`n╰────────────────╯",
@@ -619,6 +766,14 @@ $decoded = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($base64))
                 )
                 'tasks-list-running' = @(
                     "╭────────────────╮`n│ Tasks │`n│ Subagents │`n│ ❯ ◉ task [background]… model │`n│ Shell Commands │`n│  No shell commands │`n│ enter details │`n│ esc close │`n╰────────────────╯",
+                    'working', 'tasks_list_running'
+                )
+                'tasks-list-running-same-row' = @(
+                    "╭────────────────╮`n│ Tasks │`n│ Subagents │`n│ ❯ ● task [background]… model │`n│ Shell Commands │`n│  No shell commands │`n│ ↑/↓ navigate · enter details · esc close │`n╰────────────────╯",
+                    'working', 'tasks_list_running'
+                )
+                'tasks-list-running-wrapped-hints' = @(
+                    "╭────────────────╮`n│ Tasks │`n│ Subagents │`n│ ❯ ◎ task [background]… model │`n│ Shell Commands │`n│  No shell commands │`n│ ↑/↓ navigate · enter details │`n│ · x kill · esc close │`n╰────────────────╯",
                     'working', 'tasks_list_running'
                 )
                 'tasks-list-idle' = @(
@@ -631,6 +786,42 @@ $decoded = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($base64))
                 )
                 'tasks-detail-idle' = @(
                     "Subagent general-purpose · idle (28s)`nModel: gpt-6.1-sol`n╻▄▄▄▄`n┃ Message this subagent (idle -- will wake it)...`n╹▀▀▀▀`nEsc back to tasks · ctrl+o expand tools",
+                    'idle', 'tasks_detail_idle'
+                )
+                'tasks-detail-running-esc-clear' = @(
+                    "Subagent general-purpose · running (31s)`nModel: gpt-6.1-sol`n╻▄▄▄▄`n┃ Message this subagent...`n╹▀▀▀▀`nEsc clear · ctrl+o expand tools",
+                    'working', 'tasks_detail_running'
+                )
+                'shell-details-running' = @(
+                    "╭────────────────────────────────╮`n│ Shell Details                  │`n│ Status:  ◉ Running (12s)       │`n│ ID:      1                     │`n│ Command                        │`n│ Start-Sleep -Seconds 30        │`n│ b background · x kill · esc back │`n╰────────────────────────────────╯",
+                    'working', 'tasks_detail_running'
+                )
+                'shell-details-running-tasks-word-preview' = @(
+                    "╭────────────────────────────────╮`n│ Shell Details                  │`n│ Status:  ◉ Running (12s)       │`n│ ID:      1                     │`n│ Command                        │`n│ pwsh Tasks.ps1                 │`n│ b background · x kill · esc back │`n╰────────────────────────────────╯",
+                    'working', 'tasks_detail_running'
+                )
+                'shell-details-running-stale-completed' = @(
+                    "Shell command foo · completed (15s)`n╭────────────────────────────────╮`n│ Shell Details                  │`n│ Status:  ◉ Running (12s)       │`n│ ID:      2                     │`n│ Command                        │`n│ pwsh Tasks.ps1                 │`n│ b background · x kill · esc back │`n╰────────────────────────────────╯",
+                    'working', 'tasks_detail_running'
+                )
+                'shell-details-running-completed-preview' = @(
+                    "╭────────────────────────────────╮`n│ Shell Details                  │`n│ Status:  ◉ Running (12s)       │`n│ ID:      2                     │`n│ Command                        │`n│ Status:  ○ Completed (15s)     │`n│ b background · x kill · esc back │`n╰────────────────────────────────╯",
+                    'working', 'tasks_detail_running'
+                )
+                'unframed-shell-running-with-unrelated-status-box' = @(
+                    "Shell command pwsh Tasks.ps1 · running (12s)`n╭────────────────────────────────╮`n│ Status:  ◉ Running (12s)       │`n│ Item: diagnostic widget        │`n│ esc close                      │`n╰────────────────────────────────╯`nEsc back to tasks",
+                    'idle', ''
+                )
+                'unrelated-status-box' = @(
+                    "╭────────────────────────────────╮`n│ Status:  ◉ Running (12s)       │`n│ Item: diagnostic widget        │`n│ esc close                      │`n╰────────────────────────────────╯",
+                    'idle', ''
+                )
+                'stale-working-before-idle-subagent-detail' = @(
+                    "◉ Working · 2.2 KiB ctrl+c interrupt`nSubagent general-purpose · idle (28s)`nModel: gpt-6.1-sol`n╻▄▄▄▄`n┃ Message this subagent (idle -- will wake it)...`n╹▀▀▀▀`nEsc back to tasks · ctrl+o expand tools",
+                    'idle', 'tasks_detail_idle'
+                )
+                'stale-running-before-idle-tasks-frame' = @(
+                    "Subagent general-purpose · running (31s)`n╭────────────────╮`n│ Tasks │`n│ Subagents │`n│  No subagents │`n│ Shell Commands │`n│  No shell commands │`n│ esc close │`n╰────────────────╯",
                     'idle', ''
                 )
             }
@@ -653,6 +844,140 @@ $decoded = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($base64))
                     $rule -ceq [string]$frames[$frameName][2]
                 ) "$frameName classified as $($explain.state)/$rule"
             }
+
+            $created = & ($herdrCommand.Source) workspace create `
+                --cwd $engineRoot --label transition --no-focus
+            if ($LASTEXITCODE -ne 0) {
+                throw "Herdr workspace create failed with exit $LASTEXITCODE"
+            }
+            $pane = ($created | ConvertFrom-Json -NoEnumerate).result.root_pane.pane_id
+            Assert (-not [string]::IsNullOrWhiteSpace($pane)) `
+                'Herdr transition workspace did not return a pane id'
+
+            $activePath = Join-Path $engineRoot 'transition-active.txt'
+            $idlePath = Join-Path $engineRoot 'transition-idle.txt'
+            $signalPath = Join-Path $engineRoot 'transition-signal.txt'
+            [IO.File]::WriteAllText(
+                $activePath,
+                "╭────────────────────────────────╮`n│ Tasks │`n│ Subagents │`n│ ❯ ◉ transition fixture │`n│ Shell Commands │`n│  No shell commands │`n│ ↑/↓ navigate · enter details │`n│ · x kill · esc close │`n╰────────────────────────────────╯`n",
+                [Text.UTF8Encoding]::new($false)
+            )
+            [IO.File]::WriteAllText(
+                $idlePath,
+                "╭────────────────────────────────╮`n│ Tasks │`n│ Subagents │`n│ ❯ ○ transition fixture │`n│ Shell Commands │`n│  No shell commands │`n│ ↑/↓ navigate · enter details │`n│ · x kill · esc close │`n╰────────────────────────────────╯`n",
+                [Text.UTF8Encoding]::new($false)
+            )
+
+            $dotnet = Get-Command dotnet -CommandType Application -ErrorAction SilentlyContinue
+            if (-not $dotnet) {
+                throw 'FAIL: dotnet is required for the native copilot.exe transition fixture'
+            }
+            $fixtureProject = Join-Path $engineRoot 'CopilotFixture.csproj'
+            $fixtureSource = Join-Path $engineRoot 'Program.cs'
+            $fixtureOutput = Join-Path $engineRoot 'copilot-fixture'
+            [IO.File]::WriteAllText(
+                $fixtureProject,
+                @'
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <AssemblyName>copilot</AssemblyName>
+    <UseAppHost>true</UseAppHost>
+  </PropertyGroup>
+</Project>
+'@,
+                [Text.UTF8Encoding]::new($false)
+            )
+            [IO.File]::WriteAllText(
+                $fixtureSource,
+                @'
+using System;
+using System.IO;
+using System.Text;
+using System.Threading;
+
+public static class Program
+{
+    public static int Main(string[] args)
+    {
+        var encoding = new UTF8Encoding(false);
+        Console.OutputEncoding = encoding;
+        Console.Clear();
+        Console.Out.Write(File.ReadAllText(args[0], encoding));
+        Console.Out.Flush();
+        while (!File.Exists(args[2]))
+        {
+            Thread.Sleep(50);
+        }
+        Console.Clear();
+        Console.Out.Write(File.ReadAllText(args[1], encoding));
+        Console.Out.Flush();
+        Thread.Sleep(30000);
+        return 0;
+    }
+}
+'@,
+                [Text.UTF8Encoding]::new($false)
+            )
+            $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
+            $env:DOTNET_SKIP_FIRST_TIME_EXPERIENCE = '1'
+            & $dotnet.Source build $fixtureProject -c Release -o $fixtureOutput `
+                --nologo --verbosity quiet -p:RestoreIgnoreFailedSources=true
+            if ($LASTEXITCODE -ne 0) {
+                throw "copilot.exe fixture build failed with exit $LASTEXITCODE"
+            }
+            $fixtureExecutable = Join-Path $fixtureOutput 'copilot.exe'
+            Assert ([IO.File]::Exists($fixtureExecutable)) `
+                'copilot.exe transition fixture was not built'
+
+            $escapedFixtureExecutable = $fixtureExecutable.Replace("'", "''")
+            $escapedActivePath = $activePath.Replace("'", "''")
+            $escapedIdlePath = $idlePath.Replace("'", "''")
+            $escapedSignalPath = $signalPath.Replace("'", "''")
+            & ($herdrCommand.Source) pane send-text $pane `
+                "& '$escapedFixtureExecutable' '$escapedActivePath' '$escapedIdlePath' '$escapedSignalPath'" |
+                Out-Null
+            & ($herdrCommand.Source) pane send-keys $pane Enter | Out-Null
+            $activeStateSeen = $false
+            for ($attempt = 0; $attempt -lt 30; $attempt++) {
+                Start-Sleep -Milliseconds 200
+                $paneState = (& ($herdrCommand.Source) pane get $pane |
+                    ConvertFrom-Json -NoEnumerate).result.pane
+                $visible = & ($herdrCommand.Source) pane read $pane `
+                    --source visible --lines 40 --format text 2>$null
+                if ($paneState.agent -ceq 'copilot' -and
+                    $paneState.agent_status -ceq 'working' -and
+                    ($visible -join "`n") -match '❯\s*◉\s+transition fixture') {
+                    $activeStateSeen = $true
+                    break
+                }
+            }
+            Assert $activeStateSeen `
+                'live Copilot pane did not publish the active /tasks state'
+
+            [IO.File]::WriteAllText(
+                $signalPath,
+                'transition',
+                [Text.UTF8Encoding]::new($false)
+            )
+            $idleStateSeen = $false
+            for ($attempt = 0; $attempt -lt 30; $attempt++) {
+                Start-Sleep -Milliseconds 200
+                $paneState = (& ($herdrCommand.Source) pane get $pane |
+                    ConvertFrom-Json -NoEnumerate).result.pane
+                $visible = & ($herdrCommand.Source) pane read $pane `
+                    --source visible --lines 40 --format text 2>$null
+                if ($paneState.agent -ceq 'copilot' -and
+                    $paneState.agent_status -ceq 'idle' -and
+                    ($visible -join "`n") -match '❯\s*○\s+transition fixture') {
+                    $idleStateSeen = $true
+                    break
+                }
+            }
+            Assert $idleStateSeen `
+                'live Copilot pane did not transition from active /tasks to idle'
+            & ($herdrCommand.Source) pane send-keys $pane ctrl+c | Out-Null
         } finally {
             if ($null -ne $server -and -not $server.HasExited) {
                 & ($herdrCommand.Source) server stop 2>$null | Out-Null
