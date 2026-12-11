@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-11
+
 ### Added
 - `00.PreConfig.ps1` / `Install-All.ps1` / `02.Driver.ps1` — detect Windows CPU architecture without localized environment labels, resolve the native Program Files directory from WOW64 hosts, install the verified PowerShell 7.6 LTS ARM64 MSI with fail-closed redirect/SHA-256/Authenticode checks, and prevent later ARM64 pipeline steps from launching through a verified x64/x86 PowerShell executable.
 - `Tests\Arm64Support.Tests.ps1` — cover PE architecture parsing, PowerShell 5.1 parsing, ARM64 MSI flow, verified download allowlists, Git replacement provenance, Terraform package binding/path/hash behavior, SayIt asset selection, and NVM/Node exact-version/PATH ARM64 conversion.
@@ -221,7 +223,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - PowerShell with Administrator privileges
 - Internet connection
 
-[Unreleased]: https://github.com/lettucebo/Ci.Environment/compare/1.2.0...HEAD
+[Unreleased]: https://github.com/lettucebo/Ci.Environment/compare/2.0.0...HEAD
+[2.0.0]: https://github.com/lettucebo/Ci.Environment/compare/1.2.0...2.0.0
 [1.2.0]: https://github.com/lettucebo/Ci.Environment/compare/1.1.1...1.2.0
 [1.1.1]: https://github.com/lettucebo/Ci.Environment/compare/1.1.0...1.1.1
 [1.1.0]: https://github.com/lettucebo/Ci.Environment/compare/1.0.0...1.1.0
