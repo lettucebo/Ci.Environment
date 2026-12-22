@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `ENVIRONMENT-MONEY-SANDBOX.ps1` — installs Visual Studio Code and downloads `copilot-instructions.md` from https://gist.github.com/lettucebo/6fe5fb1d212a8b0e708cad38f18c3e88 into `$HOME\.copilot`.
+
 ### Changed
 - `ENVIRONMENT-MONEY-SANDBOX.ps1` — now installs everything with WinGet (Chocolatey removed): PowerShell 7, 7-Zip, Intelligent Terminal replacing Windows Terminal, GitHub Copilot CLI, Tailscale; no reboot; drops the reboot-only `Set-WinSystemLocale` step. (#115)
 
