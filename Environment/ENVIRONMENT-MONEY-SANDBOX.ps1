@@ -48,6 +48,7 @@ $apps = @(
     'Microsoft.PowerShell'
     '7zip.7zip'
     'Microsoft.IntelligentTerminal'
+    'Microsoft.VisualStudioCode'
     'GitHub.Copilot'
     'Tailscale.Tailscale'
 )
@@ -56,7 +57,11 @@ foreach ($app in $apps) {
     winget install --id $app --exact --source winget --silent --accept-source-agreements --accept-package-agreements
 }
 
+# 下載 Copilot 自訂指示（Copilot CLI 與 VS Code 的 Copilot 都會讀）
+New-Item -ItemType Directory -Path "$HOME\.copilot" -Force | Out-Null
+Invoke-RestMethod 'https://gist.githubusercontent.com/lettucebo/6fe5fb1d212a8b0e708cad38f18c3e88/raw' -OutFile "$HOME\.copilot\copilot-instructions.md"
+
 # 重啟 Explorer，讓傳統右鍵選單生效（不需重開機）
 Stop-Process -Name explorer -Force
 
-Write-Host "`n Done. Open a new terminal to use copilot and tailscale; check any install errors above." -ForegroundColor Green
+Write-Host "`n Done. Open a new terminal to use code, copilot and tailscale; check any install errors above." -ForegroundColor Green
