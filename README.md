@@ -163,6 +163,8 @@ For setup, connection, and troubleshooting details, see the [Remote Access notes
 
 For testing in Windows Sandbox environment:
 
+The script installs PowerShell 7, Intelligent Terminal, GitHub Copilot CLI, Tailscale, and 7-Zip via WinGet with no reboot; afterwards, open a new terminal and sign in with `copilot` (`/login`) and `tailscale up`.
+
 [Open `ENVIRONMENT-MONEY-SANDBOX.ps1`](./Environment/ENVIRONMENT-MONEY-SANDBOX.ps1)
 
 ```powershell
