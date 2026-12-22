@@ -56,10 +56,6 @@ foreach ($app in $apps) {
     winget install --id $app --exact --source winget --silent --accept-source-agreements --accept-package-agreements
 }
 
-# 將 Intelligent Terminal 設為預設終端機
-reg.exe add 'HKCU\Console\%%Startup' /v DelegationConsole /t REG_SZ /d '{7ABAC0AD-3AEF-4556-ABE7-C1812594E071}' /f
-reg.exe add 'HKCU\Console\%%Startup' /v DelegationTerminal /t REG_SZ /d '{ECC17785-94ED-4359-B545-0472B7D0275F}' /f
-
 # 重啟 Explorer，讓傳統右鍵選單生效（不需重開機）
 Stop-Process -Name explorer -Force
 

@@ -163,7 +163,7 @@ iex (Invoke-RestMethod 'https://raw.githubusercontent.com/lettucebo/Ci.Environme
 
 於 Windows Sandbox 環境中測試：
 
-此腳本會透過 WinGet 安裝 PowerShell 7、Intelligent Terminal（設為預設終端機）、GitHub Copilot CLI、Tailscale 與 7-Zip，且不需要重新啟動；之後請開啟新的終端機，並執行 `copilot`（`/login`）與 `tailscale up` 登入。
+此腳本會透過 WinGet 安裝 PowerShell 7、Intelligent Terminal、GitHub Copilot CLI、Tailscale 與 7-Zip，且不需要重新啟動；之後請開啟新的終端機，並執行 `copilot`（`/login`）與 `tailscale up` 登入。
 
 [開啟 `ENVIRONMENT-MONEY-SANDBOX.ps1`](./Environment/ENVIRONMENT-MONEY-SANDBOX.ps1)
 
