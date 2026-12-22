@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
-- `ENVIRONMENT-MONEY-SANDBOX.ps1` — now installs everything with WinGet (Chocolatey removed): PowerShell 7, 7-Zip, Intelligent Terminal as the default terminal (replacing Windows Terminal), GitHub Copilot CLI, Tailscale; no reboot; drops the reboot-only `Set-WinSystemLocale` step.
+- `ENVIRONMENT-MONEY-SANDBOX.ps1` — now installs everything with WinGet (Chocolatey removed): PowerShell 7, 7-Zip, Intelligent Terminal as the default terminal (replacing Windows Terminal), GitHub Copilot CLI, Tailscale; no reboot; drops the reboot-only `Set-WinSystemLocale` step. (#115)
 
 ## [2.0.0] - 2026-12-11
 
